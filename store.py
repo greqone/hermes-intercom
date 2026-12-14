@@ -41,6 +41,7 @@ INTERCOM_TAG_RE = INTERCOM_CARD_PREFIX_RE
 # Columns optional in ``sessions``; a partial/older ``state.db`` projects them as ``NULL AS <col>``.
 _SESSION_OPTIONAL_COLUMNS = (
     "source",
+    "created_source",
     "model",
     "parent_session_id",
     "started_at",
@@ -569,6 +570,7 @@ def query_sessions(
             "_active": item_active,
             "_end_reason": str(_row_get(r, "end_reason") or "").strip().lower(),
             "_parent_end_reason": str(_row_get(r, "parent_end_reason") or "").strip().lower(),
+            "_created_source": _row_get(r, "created_source") if row_source.strip().lower() == "local" else "",
             "_user_id": _principal(_row_get(r, "user_id")),
         }
         if bound_principal and not session_owned_by(item, bound_principal):
@@ -840,6 +842,7 @@ def _row_to_session(r, sid_to_key, *, ns, caller_session_id, caller_session_key)
         "_active": ended_at is None or ended_at == "",
         "_end_reason": str(_row_get(r, "end_reason") or "").strip().lower(),
         "_parent_end_reason": str(_row_get(r, "parent_end_reason") or "").strip().lower(),
+        "_created_source": _row_get(r, "created_source") if row_source.strip().lower() == "local" else "",
         "_user_id": _principal(_row_get(r, "user_id")),
     }
 

@@ -4,8 +4,8 @@ description: >
   Cross-session discovery and messaging within one Hermes profile. Reads a
   schema-tolerant state.db and sends attributed messages exclusively through
   ctx.inject_message, with hop protection, bounded retry identities, duplicate
-  detection and rate limits. Refuses CLI/unknown sender surfaces and unverified
-  or dormant targets that the public API cannot reach. No private gateway
+  detection and rate limits. Applies sender and receiver surface rules and refuses
+  unverified or dormant targets that the public API cannot reach. No private gateway
   transport, automatic mounting, or Desktop DOM modifications.
 author: GreQ, Hermes Agent
 license: MIT
@@ -17,6 +17,14 @@ provides_tools:
 provides_hooks:
   - pre_llm_call
 config_schema:
+  senders:
+    type: dict
+    default: {allow: ["*"], deny: []}
+    description: "Sender surface allow/deny lists; deny wins. CLI and missing sender labels are always refused."
+  receivers:
+    type: dict
+    default: {allow: ["*"], deny: []}
+    description: "Receiver surface allow/deny lists; deny wins."
   max_hops:
     type: int
     default: 3

@@ -492,29 +492,39 @@ def _rollback_reservation(bucket_key: tuple[str, str], request_id: str) -> None:
         _BUCKET_HORIZON.pop(bucket_key, None)
 
 
-def _classic_cli_host(ctx: Any) -> bool:
-    """Public surface check; unknown/older contexts fail closed.
+def _surface_name(value: Any) -> str:
+    name = value.strip().lower() if isinstance(value, str) else ""
+    return "desktop" if name == "gui" else name
 
-    The public API cannot distinguish classic CLI from gateway-backed CLI turns.
-    Both are conservatively refused until core guarantees target-aware injection.
-    """
+
+def _sender_surface(ctx: Any) -> str:
     try:
-        surface = ctx.session_surface()
-        return not isinstance(surface, str) or surface.strip().lower() in {"", "cli"}
+        surface = _surface_name(ctx.session_surface())
+        # Preserve the host routing guard: the classic CLI ignores session_key.
+        return "" if surface == "cli" else surface
     except Exception:
-        return True
+        return ""
+
+
+def _surface_allowed(ctx: Any, side: str, *surfaces: str) -> bool:
+    try:
+        rules = ctx.get_config(side, {})
+    except Exception:
+        return False
+    if not isinstance(rules, Mapping):
+        return False
+    allow, deny = rules.get("allow", ["*"]), rules.get("deny", [])
+    if not all(isinstance(entries, list) and all(isinstance(item, str) for item in entries)
+               for entries in (allow, deny)):
+        return False
+    names = {"*", *surfaces}
+    return bool(names.intersection(map(_surface_name, allow)) and not names.intersection(map(_surface_name, deny)))
 
 
 def _inject(ctx: Any, payload: str, target_key: str) -> bool:
-    """Deliver ``payload`` to ``target_key``.
-
-    A classic CLI host cannot honor ``session_key`` (it swallows the text into the
-    sender's own REPL and still returns True), so that call is refused here instead
-    of being reported as queued. Any other host exception stays inside the tool
-    (W212a).
-    """
-    if _classic_cli_host(ctx):
-        logger.debug("hermes-intercom: refusing inject_message from a classic CLI host")
+    """Queue a turn through the public host API without retrying a failed injection."""
+    if not _sender_surface(ctx):
+        logger.debug("hermes-intercom: refusing inject_message from an unroutable surface")
         return False
     try:
         return bool(ctx.inject_message(payload, session_key=target_key))
@@ -566,10 +576,16 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             }
         )
 
-    if _classic_cli_host(ctx):
+    sender_surface = _sender_surface(ctx)
+    if not sender_surface:
         return _json({
             "ok": False, "error": "surface_cannot_route",
             "message": "Cross-session sends require a known non-CLI session surface; this host cannot safely route the target.",
+        })
+    if not _surface_allowed(ctx, "senders", sender_surface):
+        return _json({
+            "ok": False, "error": "surface_refused",
+            "message": "This sender surface is not allowed.",
         })
 
     cfg = read_settings(ctx)
@@ -687,6 +703,15 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             and _same_operation_target(prior_early, target_arg, resolved["session_id"], home)
         ):
             return _json({**prior_early["result"], "replayed": True})
+
+    receiver_surfaces = [_surface_name(resolved["source"]) or "unknown"]
+    if created_surface := _surface_name(resolved.get("_created_source")):
+        receiver_surfaces.append(created_surface)
+    if not _surface_allowed(ctx, "receivers", *receiver_surfaces):
+        return _json({
+            "ok": False, "error": "surface_refused",
+            "message": "This receiver surface is not allowed.",
+        })
 
     target_key = resolved["session_key"]
     if not target_key:

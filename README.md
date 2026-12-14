@@ -6,7 +6,7 @@ Cross-session discovery and messaging for Hermes Agent (`>=0.22.5`).
 
 - `session_list` reads the active profile's `state.db` without writing to it. It lists active/recent sessions with IDs, titles, source, model, cwd, route, message count and activity. Optional query/source filters apply before the result limit; subagents, cron, hidden/archived sessions and superseded compression ancestors are excluded by default.
 - `session_send` resolves an exact session ID, route key, ID prefix of at least six characters, or unique title. It sends only through **`ctx.inject_message(..., session_key=...)`**. Successful calls return `scheduled`: the host accepted scheduling, not proof the recipient ran or that delivery is durable.
-- CLI and unknown sender surfaces are refused using `ctx.session_surface()`. This conservatively includes gateway-backed CLI turns because the public surface does not distinguish them from classic CLI. Desktop, TUI, ACP and messaging-channel turns may send when the host grants injection.
+- By default, senders with a nonempty, non-CLI surface label can message any routable receiver when the host grants injection. Optional [surface rules](#surface-rules) can restrict either side; a denied, invalid, or unreadable policy returns `surface_refused`.
 - An unverified route returns `route_unverified`. A dormant target that the public API cannot reach returns `injection_refused`. Open/resume that target using Hermes and retry only after a confirmed refusal. **The plugin does not mount sessions or use a private WebSocket fallback.** Old `auto_mount_dormant` and `mount_timeout_seconds` settings no longer have any effect.
 
 `addressable` means a route key can be named; `routed` is discovery metadata. The send path rechecks `gateway_routing` when available and refuses stale or differently owned routes. Neither field guarantees that a target is currently mounted. In older schemas without a routing index, explicit route metadata is used and the public API decides admission.
@@ -46,9 +46,17 @@ plugins:
         dedup_window_seconds: 120
         burst_window_seconds: 600
         max_messages_per_window: 10
+        senders: {allow: ["*"], deny: []}
+        receivers: {allow: ["*"], deny: []}
 ```
 
 `max_hops` is 1–10; `dedup_window_seconds` is 0–3600 (0 disables deduplication); `burst_window_seconds` is 1–86400; `max_messages_per_window` is 1–200. Invalid low/nonfinite values use documented defaults; high values are capped. These limits do not grant permission to send.
+
+## Surface rules
+
+The optional `senders` and `receivers` settings both default to `{allow: ["*"], deny: []}`. No config change is needed on upgrade. An empty `allow` permits nothing, `"*"` matches all surfaces, and deny rules win. Names are case-insensitive, with `gui` an alias for `desktop`. CLI and missing sender labels still return `surface_cannot_route`, regardless of the lists.
+
+Receiver rules match the stored source and, for `local` rows, the original creation source when available. For example, `deny: [desktop]` also blocks `local` rows created by Desktop. Missing and blank receiver labels match `unknown`; sessions labelled `tool` or `oneshot` match those names. A retained retry can replay a prior result without sending again, even if the receiver is now denied.
 
 ## Desktop presentation
 

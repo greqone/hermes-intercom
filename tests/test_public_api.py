@@ -35,6 +35,110 @@ def test_unavailable_surface_fails_closed(tmp_path):
     assert not ctx.injected
 
 
+@pytest.mark.parametrize(('surface', 'allowed'), [
+    ('desktop', True), ('gui', True), ('tui', True), ('acp', True),
+    ('discord', True), ('telegram', True), ('custom-surface', True),
+    (' UNKNOWN ', True), ('*', True), ('cli', False), (' CLI ', False),
+    ('', False), ('  ', False), (None, False), (42, False),
+])
+def test_unconfigured_surfaces_keep_existing_delivery_policy(tmp_path: Path, surface: object, allowed: bool) -> None:
+    home, ctx = pair(tmp_path)
+    assert 'senders' not in ctx._settings and 'receivers' not in ctx._settings
+    ctx.session_surface = lambda: surface
+    with sqlite3.connect(home / 'state.db') as con:
+        con.execute("UPDATE sessions SET source=NULL WHERE id='local-target-0001'")
+    result = send(ctx, target='local-target-0001', message='no policy settings')
+    if allowed:
+        assert result.get('status') == 'scheduled', result
+        assert len(ctx.injected) == 1
+    else:
+        assert result.get('error') == 'surface_cannot_route', result
+        assert not ctx.injected
+
+
+@pytest.mark.parametrize(('side', 'rules'), [
+    ('senders', {'allow': []}),
+    ('receivers', {'allow': []}),
+    ('senders', {'deny': ['desktop']}),
+    ('receivers', {'deny': ['local']}),
+    ('receivers', {'allow': ['Target', 'local-target-0001']}),
+    ('receivers', {'allow': '*'}),
+])
+def test_surface_rules_refuse_before_injection(tmp_path: Path, side: str, rules: dict) -> None:
+    _, ctx = pair(tmp_path)
+    ctx._settings[side] = rules
+    assert send(ctx, target='local-target-0001', message='not allowed')['error'] == 'surface_refused'
+    assert not ctx.injected
+
+
+@pytest.mark.parametrize(('source', 'created_source'), [('gui', None), ('local', 'desktop')])
+def test_receiver_rules_match_desktop_alias_and_creation_source(
+    tmp_path: Path, source: str, created_source: str | None,
+) -> None:
+    home, ctx = pair(tmp_path)
+    with sqlite3.connect(home / 'state.db') as con:
+        con.execute('ALTER TABLE sessions ADD COLUMN created_source TEXT')
+        con.execute('UPDATE sessions SET source=?, created_source=? WHERE id=?',
+                    (source, created_source, 'local-target-0001'))
+    ctx._settings['receivers'] = {'allow': ['*'], 'deny': ['DESKTOP']}
+    assert send(ctx, target='local-target-0001', message='denied')['error'] == 'surface_refused'
+    assert not ctx.injected
+    ctx._settings['receivers'] = {'allow': ['gui']}
+    assert send(ctx, target='local-target-0001', message='allowed')['status'] == 'scheduled'
+
+
+@pytest.mark.parametrize('side', ['senders', 'receivers'])
+@pytest.mark.parametrize('unreadable', [False, True], ids=['invalid-null', 'getter-error'])
+def test_invalid_or_unreadable_policy_refuses_send(
+    tmp_path: Path, side: str, unreadable: bool,
+) -> None:
+    _, ctx = pair(tmp_path)
+    if unreadable:
+        get_config = ctx.get_config
+
+        def read_config(key, default=None):
+            if key == side:
+                raise RuntimeError('settings unavailable')
+            return get_config(key, default)
+
+        ctx.get_config = read_config
+    else:
+        ctx._settings[side] = None
+    result = send(ctx, target='Target', message='not allowed')
+    assert result.get('error') == 'surface_refused', result
+    assert not ctx.injected
+
+
+@pytest.mark.parametrize('source', [None, '', ' UNKNOWN '])
+def test_unknown_receiver_can_be_denied(tmp_path: Path, source: str | None) -> None:
+    home, ctx = pair(tmp_path)
+    with sqlite3.connect(home / 'state.db') as con:
+        con.execute("UPDATE sessions SET source=? WHERE id='local-target-0001'", (source,))
+    ctx._settings['receivers'] = {'deny': ['unknown']}
+    result = send(ctx, target='Target', message='unknown receiver')
+    assert result.get('error') == 'surface_refused', result
+    assert not ctx.injected
+
+
+def test_receiver_policy_change_does_not_prevent_retained_retry(tmp_path: Path) -> None:
+    _, ctx = pair(tmp_path)
+    first = send(ctx, target='Target', message='already sent', request_id='retained')
+    assert first['status'] == 'scheduled'
+    ctx._settings['receivers'] = {'allow': []}
+    replay = send(ctx, target='Target', message='already sent', request_id='retained')
+    assert replay == dict(first, replayed=True)
+    assert send(ctx, target='Target', message='new send')['error'] == 'surface_refused'
+    assert len(ctx.injected) == 1
+
+
+def test_receiver_policy_does_not_shadow_self_refusal(tmp_path: Path) -> None:
+    _, ctx = pair(tmp_path)
+    ctx._settings['receivers'] = {'allow': []}
+    result = send(ctx, target='local-caller-0001', message='send to self')
+    assert result.get('error') == 'target_is_self', result
+    assert not ctx.injected
+
+
 @pytest.mark.parametrize('surface', ['desktop', 'tui', 'acp', 'discord', 'telegram'])
 def test_public_injection_uses_exact_target_and_scheduling_status(tmp_path, surface):
     home, ctx = pair(tmp_path)
