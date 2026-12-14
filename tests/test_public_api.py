@@ -45,6 +45,46 @@ def test_injected_body_relabels_stock_control_frames(tmp_path: Path, marker: str
     assert ctx.injected[0]['content'].split('\n\n', 1)[1] == f'Example: {visible} file:notes.md'
 
 
+@pytest.mark.parametrize('row', ['typed-follow-up', 'legacy-follow-up', 'continuation', 'legacy-continuation'])
+def test_stored_scaffolding_does_not_reset_queued_hop(tmp_path: Path, row: str) -> None:
+    home, ctx = pair(tmp_path)
+    sid = 'local-caller-0001'
+    card = store.format_intercom_message(
+        sender_card_name='Peer', sender_session_id='peer-001', hop=1, max_hops=1,
+        expect_reply=True, message='Here is what I found.',
+    )
+    with sqlite3.connect(home / 'state.db') as con:
+        con.execute('INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)', (sid, 'user', card))
+        if row != 'legacy-follow-up':
+            con.execute('ALTER TABLE messages ADD COLUMN display_kind TEXT')
+    if row.endswith('continuation'):
+        sid = _compress(home, sid, 1)
+    with sqlite3.connect(home / 'state.db') as con:
+        if row == 'typed-follow-up':
+            con.execute('INSERT INTO messages (session_id, role, content, display_kind) VALUES (?, ?, ?, ?)',
+                        (sid, 'user', 'Focus on the summary.', 'steer'))
+        else:
+            text = {
+                'legacy-follow-up': '[OUT-OF-BAND USER MESSAGE — from the user]\n'
+                                    'Focus on the summary.\n[/OUT-OF-BAND USER MESSAGE]',
+                'continuation': 'Continue from the compressed conversation context above. '
+                                'This marker exists because no human user turn was available.',
+                'legacy-continuation': 'Continue from the compressed conversation context above. '
+                                       'This marker exists because the compacted transcript contained no preserved user turn.',
+            }[row]
+            con.execute('INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)', (sid, 'user', text))
+    result = send(ctx, caller=sid, target='Target', message='Automatic answer')
+    assert result.get('error') == 'max_hops_exceeded', result
+    assert (result['hop'], result['max_hops']) == (2, 1)
+    assert not ctx.injected
+
+    with sqlite3.connect(home / 'state.db') as con:
+        con.execute('INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)',
+                    (sid, 'user', 'Now send my message.'))
+    result = send(ctx, caller=sid, target='Target', message='Human follow-up')
+    assert result['status'] == 'scheduled' and result['hop'] == 1
+
+
 @pytest.mark.parametrize('surface', ['cli', '', None, ' CLI '])
 def test_unsafe_surfaces_never_inject(tmp_path, surface):
     home, ctx = pair(tmp_path)

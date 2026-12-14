@@ -42,13 +42,15 @@ def test_real_schema_hidden_summary_does_not_reset_hop(tmp_path):
     plugin = _load_plugin()
     card = plugin.store.format_intercom_message(sender_card_name='A', sender_session_id='local-peer',
         hop=3, max_hops=3, expect_reply=True, message='stop')
-    # The host persists display_kind and _compressed_summary, NOT *_has_user_turn.
+    # Stock plugin injection sends plain text without a notification display kind. The
+    # standalone summary is hidden; it must not mask the queued Intercom opener.
     with sqlite3.connect(home / 'state.db') as con:
         con.execute('ALTER TABLE messages ADD COLUMN _compressed_summary INTEGER DEFAULT 0')
         con.execute('ALTER TABLE messages ADD COLUMN display_kind TEXT')
         con.executemany('INSERT INTO messages(session_id,role,content,timestamp,_compressed_summary,display_kind) VALUES (?,\'user\',?,1,?,?)',
-            [('local-parent', card, 0, 'internal_notification'),
-             ('local-child', '[CONTEXT COMPACTION — REFERENCE ONLY] summary', 1, 'hidden')])
+            [('local-parent', card, 0, None),
+             ('local-child', '[CONTEXT COMPACTION — REFERENCE ONLY] summary', 1, 'hidden'),
+             ('local-child', 'Background work finished.', 0, 'internal_notification')])
     result = _send(RecordingContext(home), target='local-target', message='onward', caller='local-child')
     assert result.get('error') == 'max_hops_exceeded'
 

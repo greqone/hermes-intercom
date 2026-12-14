@@ -1322,8 +1322,30 @@ def parse_hop_from_text(text: str | None) -> int:
     return parse_intercom_tag(text)[0]
 
 
+# Stock session_rules/turns.py recognizes both spellings by content. The reply-anchor
+# path can persist this placeholder without setting a display kind, even in new databases.
+_COMPRESSION_CONTINUATION_ROWS = frozenset({
+    "Continue from the compressed conversation context above. "
+    "This marker exists because no human user turn was available.",
+    "Continue from the compressed conversation context above. This marker exists because the compacted "
+    "transcript contained no preserved user turn.",
+})
+
+
+def _stored_turn_tag(text: str, *, has_display_kind: bool) -> tuple[int, int] | None:
+    live = _unwrap_carrier(text).strip()
+    if not live or live in _COMPRESSION_CONTINUATION_ROWS:
+        return None
+    if not has_display_kind and (
+        live.startswith("[CONTEXT COMPACTION — REFERENCE ONLY]")
+        or (live.startswith("[OUT-OF-BAND USER MESSAGE") and live.endswith("[/OUT-OF-BAND USER MESSAGE]"))
+    ):
+        return None
+    return parse_intercom_tag(text)
+
+
 def latest_user_message_tag(home: Path, session_id: str) -> tuple[int, int]:
-    """Fallback tag reader: ``(hop, sender_max_hops)`` of the latest user message.
+    """Fallback tag reader: ``(hop, sender_max_hops)`` for the latest stored turn opener.
 
     ``(-1, 0)`` means the store could not be read, which is not an untagged turn.
 
@@ -1344,6 +1366,7 @@ def latest_user_message_tag(home: Path, session_id: str) -> tuple[int, int]:
         if "content" not in msg_cols or "session_id" not in msg_cols:
             return 0, 0
         has_role = "role" in msg_cols
+        has_display_kind = "display_kind" in msg_cols
         order_col = "id" if "id" in msg_cols else ("timestamp" if "timestamp" in msg_cols else "rowid")
         current = sid
         seen: set[str] = set()
@@ -1354,12 +1377,10 @@ def latest_user_message_tag(home: Path, session_id: str) -> tuple[int, int]:
                 return -1, 0
             seen.add(current)
             where = "session_id = ?" + (" AND role = 'user'" if has_role else "")
-            # A pure compression summary is not a turn, so it must not hide the parent's card
-            # (S-R02). The host never stores _compressed_summary_has_user_turn: it hides a standalone
-            # summary with display_kind = 'hidden' (agent/session_persistence.py). A carrier that still
-            # holds a real user ask keeps its visibility, so skipping only the hidden rows keeps that ask.
-            if "display_kind" in msg_cols:
-                where += " AND COALESCE(display_kind, '') != 'hidden'"
+            # Stock Hermes marks standalone summaries hidden and mid-turn follow-ups steer.
+            # Other nonempty kinds are display-only or synthetic, not queued turn openers.
+            if has_display_kind:
+                where += " AND COALESCE(display_kind, '') = ''"
             elif "_compressed_summary" in msg_cols and "_compressed_summary_has_user_turn" in msg_cols:
                 where += (
                     " AND (COALESCE(_compressed_summary, 0) = 0"
@@ -1369,13 +1390,17 @@ def latest_user_message_tag(home: Path, session_id: str) -> tuple[int, int]:
             # the host still shows (R5-S02). A store without the column keeps the old query.
             if "active" in msg_cols:
                 where += " AND COALESCE(active, 1) = 1"
-            row = con.execute(
-                f"SELECT content FROM messages WHERE {where} ORDER BY {order_col} DESC LIMIT 1",
+            rows = con.execute(
+                f"SELECT content FROM messages WHERE {where} ORDER BY {order_col} DESC",
                 (current,),
-            ).fetchone()
-            if row is not None:
-                # A real user turn (tagged or not) is authoritative for this segment.
-                return parse_intercom_tag(str(_row_get(row, "content") or ""))
+            )
+            try:
+                for row in rows:
+                    tag = _stored_turn_tag(str(_row_get(row, "content") or ""), has_display_kind=has_display_kind)
+                    if tag is not None:
+                        return tag
+            finally:
+                rows.close()
             current = _parent_session_id(con, current)
         # A truncated/cyclic history is unknown, never permission to restart at hop one.
         return (-1, 0) if current else (0, 0)
