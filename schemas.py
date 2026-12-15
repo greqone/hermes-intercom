@@ -53,7 +53,7 @@ SESSION_SEND_SCHEMA: dict = {
         "Send a message to another Hermes session in the same profile (by session_id, prefix, session_key, "
         "or unique title substring). Uses only the public ctx.inject_message API. "
         "Returns scheduled when the host accepts scheduling, not proof of execution or durable "
-        "delivery. Refuses CLI/unknown sender surfaces and unverified routes. It does not mount "
+        "delivery. Applies sender and receiver surface rules and refuses unverified routes. It does not mount "
         "dormant targets or bypass an injection refusal. Shows an attributed native notice in "
         "Hermes Desktop and enforces hop, duplicate and rate guards. When the profile stores "
         "more than one sessions.user_id, a target for a different or unknown user returns "
