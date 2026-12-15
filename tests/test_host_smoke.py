@@ -192,6 +192,10 @@ def test_real_plugin_manager_and_registry_dispatch_positive_and_negative(
         assert len(injected_Payloads) == 1
         assert injected_Payloads[0]["session_key"] == f"agent:main:local:dm:{sid_b}"
         assert "elo z prawdziwego rejestru xD" in injected_Payloads[0]["content"]
+
+        frames = mgr.invoke_hook("pre_llm_call", session_id=sid_b, user_message=injected_Payloads[0]["content"])
+        assert "not the user" in frames[0]["context"]
+        assert sid_a in frames[0]["context"]
     finally:
         mgr.unload()
         mgr.clear_gateway_message_injector(owner)
