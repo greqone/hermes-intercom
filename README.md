@@ -56,6 +56,8 @@ plugins:
 
 The optional `senders` and `receivers` settings both default to `{allow: ["*"], deny: []}`. No config change is needed on upgrade. An empty `allow` permits nothing, `"*"` matches all surfaces, and deny rules win. Names are case-insensitive, with `gui` an alias for `desktop`. CLI and missing sender labels still return `surface_cannot_route`, regardless of the lists.
 
+Any key other than `allow` or `deny` makes that policy refuse all sends.
+
 Receiver rules match the stored source and, for `local` rows, the original creation source when available. For example, `deny: [desktop]` also blocks `local` rows created by Desktop. Missing and blank receiver labels match `unknown`; sessions labelled `tool` or `oneshot` match those names. A retained retry can replay a prior result without sending again, even if the receiver is now denied.
 
 ## Desktop presentation

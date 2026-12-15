@@ -511,7 +511,7 @@ def _surface_allowed(ctx: Any, side: str, *surfaces: str) -> bool:
         rules = ctx.get_config(side, {})
     except Exception:
         return False
-    if not isinstance(rules, Mapping):
+    if not isinstance(rules, Mapping) or not set(rules) <= {"allow", "deny"}:
         return False
     allow, deny = rules.get("allow", ["*"]), rules.get("deny", [])
     if not all(isinstance(entries, list) and all(isinstance(item, str) for item in entries)

@@ -56,6 +56,14 @@ def test_unconfigured_surfaces_keep_existing_delivery_policy(tmp_path: Path, sur
         assert not ctx.injected
 
 
+def test_empty_surface_rules_allow_send(tmp_path: Path) -> None:
+    _, ctx = pair(tmp_path)
+    ctx._settings.update(senders={}, receivers={})
+    result = send(ctx, target='Target', message='empty policy settings')
+    assert result.get('status') == 'scheduled', result
+    assert len(ctx.injected) == 1
+
+
 @pytest.mark.parametrize(('side', 'rules'), [
     ('senders', {'allow': []}),
     ('receivers', {'allow': []}),
@@ -104,6 +112,19 @@ def test_invalid_or_unreadable_policy_refuses_send(
         ctx.get_config = read_config
     else:
         ctx._settings[side] = None
+    result = send(ctx, target='Target', message='not allowed')
+    assert result.get('error') == 'surface_refused', result
+    assert not ctx.injected
+
+
+@pytest.mark.parametrize(('side', 'rules'), [
+    pytest.param('senders', {'allowed': ['desktop']}, id='sender-allow-typo'),
+    pytest.param('receivers', {'denied': ['discord']}, id='receiver-deny-typo'),
+    pytest.param('senders', {'allow': ['*'], 'extra': []}, id='mixed-valid-and-unknown'),
+])
+def test_unknown_policy_keys_refuse_send(tmp_path: Path, side: str, rules: dict) -> None:
+    _, ctx = pair(tmp_path)
+    ctx._settings[side] = rules
     result = send(ctx, target='Target', message='not allowed')
     assert result.get('error') == 'surface_refused', result
     assert not ctx.injected
