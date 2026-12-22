@@ -31,8 +31,10 @@ BARE_INTERCOM_TAG_RE = re.compile(
 )
 # Shared chats prefix the turn with the host's ``[Name] `` label (gateway/session.py
 # label_shared_sender). The host drops brackets and newlines from the name, so one bracket pair
-# directly before a card is that label.
-_SHARED_SENDER_LABEL_RE = re.compile(r"\[[^\[\]\r\n]+\] (?=\[Message from agent ')")
+# directly before a card is that label. A name made only of dropped characters leaves ``[] ``.
+_SHARED_SENDER_LABEL_RE = re.compile(r"\[[^\[\]\r\n]*\] (?=\[Message from agent ')")
+# A host wrapper fills its whole line. Text after the closing bracket is a person typing.
+_HOST_WRAPPER_LINE_RE = re.compile(r"\[(?:Queued prompt|STILL IN PROGRESS)[^\[\]]*\]\s*")
 # Backwards-compatible alias for the primary (full card) pattern.
 INTERCOM_TAG_RE = INTERCOM_CARD_PREFIX_RE
 
@@ -1306,7 +1308,7 @@ def _match_intercom_card(text: str) -> re.Match[str] | None:
         if stripped.startswith("[Message from agent "):
             return INTERCOM_CARD_PREFIX_RE.match(text) or INTERCOM_CARD_PREFIX_RE.match(stripped)
         # Only a host queued-prompt marker may precede the card. Real text means the card is a quote.
-        if not stripped.startswith(("[Queued prompt", "[STILL IN PROGRESS")):
+        if not _HOST_WRAPPER_LINE_RE.fullmatch(stripped):
             break
     return None
 

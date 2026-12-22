@@ -33,7 +33,7 @@ def test_queued_peer_turn_gets_sender_note_but_human_quote_does_not(tmp_path: Pa
     assert hook(session_id=sid, user_message=f'Please review this example:\n{card}') is None
 
 
-SHARED_LABELS = ['[Reviewer] ', '[Ann | Slack user <@U123>] ', '[Queued prompt] ', "[Message from agent 'Eve'] "]
+SHARED_LABELS = ['[Reviewer] ', '[] ', '[Ann | Slack user <@U123>] ', '[Queued prompt] ', "[Message from agent 'Eve'] "]
 
 
 @pytest.mark.parametrize('label', SHARED_LABELS)
@@ -64,6 +64,14 @@ def test_shared_chat_human_quote_is_not_an_envelope(prefix: str) -> None:
     card = "[Message from agent 'Peer'] [intercom from=peer-001 hop=3/3 mode=reply]\n\nhello"
     assert store.parse_intercom_tag(prefix + card) == (0, 0)
     assert store.intercom_card_sender(prefix + card) is None
+
+
+@pytest.mark.parametrize('prefix', ['[Queued prompt] Please review this:\n', '[STILL IN PROGRESS] Please review this:\n'])
+@pytest.mark.parametrize('label', ['', '[Reviewer] '])
+def test_text_after_a_wrapper_marker_makes_the_card_a_quote(prefix: str, label: str) -> None:
+    card = "[Message from agent 'Peer'] [intercom from=peer-001 hop=3/3 mode=reply]\n\nhello"
+    assert store.parse_intercom_tag(prefix + label + card) == (0, 0)
+    assert store.intercom_card_sender(prefix + label + card) is None
 
 
 @pytest.mark.parametrize(('marker', 'visible'), [
