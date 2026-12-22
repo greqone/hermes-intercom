@@ -29,6 +29,10 @@ INTERCOM_CARD_PREFIX_RE = re.compile(
 BARE_INTERCOM_TAG_RE = re.compile(
     r"^\s*\[intercom\s+from=([^\s\]]+)\s+hop=(\d+)/(\d+)\s+mode=(reply|fyi)\]"
 )
+# Shared chats prefix the turn with the host's ``[Name] `` label (gateway/session.py
+# label_shared_sender). The host drops brackets and newlines from the name, so one bracket pair
+# directly before a card is that label.
+_SHARED_SENDER_LABEL_RE = re.compile(r"\[[^\[\]\r\n]+\] (?=\[Message from agent ')")
 # Backwards-compatible alias for the primary (full card) pattern.
 INTERCOM_TAG_RE = INTERCOM_CARD_PREFIX_RE
 
@@ -1278,7 +1282,8 @@ def parse_intercom_tag(text: str | None) -> tuple[int, int]:
     """Return ``(hop, sender_max_hops)`` for the inbound intercom card in ``text``.
 
     The card must be the first thing in the message, or — when a queued prompt was prepended in
-    front of it — start its own line. The first card found is the envelope. A later card is the body
+    front of it — start its own line. A shared-chat sender label may sit directly before the card.
+    The first card found is the envelope. A later card is the body
     quoting one, so it never raises the hop or lowers the sender's budget.
 
     The line fallback used to run ``^\\s*`` under ``re.MULTILINE``, which re-scans the whole tail at
@@ -1295,6 +1300,9 @@ def _match_intercom_card(text: str) -> re.Match[str] | None:
         stripped = line.lstrip()
         if not stripped:
             continue
+        label = _SHARED_SENDER_LABEL_RE.match(stripped)
+        if label:
+            return INTERCOM_CARD_PREFIX_RE.match(stripped[label.end():])
         if stripped.startswith("[Message from agent "):
             return INTERCOM_CARD_PREFIX_RE.match(text) or INTERCOM_CARD_PREFIX_RE.match(stripped)
         # Only a host queued-prompt marker may precede the card. Real text means the card is a quote.
