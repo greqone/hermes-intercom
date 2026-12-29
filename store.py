@@ -341,8 +341,11 @@ def _load_routing_map(
     sql = f"SELECT {', '.join(wanted)} FROM gateway_routing{where}{order} LIMIT 10000"
     try:
         rows = con.execute(sql, params).fetchall()
-    except sqlite3.Error:
-        return sid_to_key, key_to_entry
+    except sqlite3.Error as exc:
+        # The table exists (PRAGMA above found its columns); a failed routing read must not
+        # look like an empty index, or callers would silently drop route ownership/compression
+        # aliases. An absent optional gateway_routing table still returns empty maps above.
+        raise StoreReadError(str(exc)) from exc
 
     norm_expected = os.path.normcase(os.path.normpath(expected_scope)) if expected_scope else ""
     for r in rows:
@@ -1568,11 +1571,25 @@ def _is_pure_summary_text(text: str) -> bool:
     return False
 
 
+def _has_leading_intercom_envelope(text: str) -> bool:
+    """True when ``text`` starts with a valid intercom card or bare hop tag.
+
+    Shared-chat sender labels and host queued-prompt lines may precede the card, exactly as
+    :func:`parse_intercom_tag` accepts them. A card later in the body is only a quotation.
+    """
+    stripped = text.lstrip()
+    if BARE_INTERCOM_TAG_RE.match(stripped) is not None:
+        return True
+    return _match_intercom_card(stripped) is not None
+
+
 def _is_runtime_notice_text(text: str) -> bool:
     """True for host scaffolding / ordinary notices, never a human turn or an intercom card."""
     stripped = _strip_timestamp_prefixes(text.lstrip()).strip()
     if not stripped:
         return True
+    if _has_leading_intercom_envelope(stripped):
+        return False
     if stripped in _RUNTIME_NOTICE_EXACT or stripped.endswith(_INTERNAL_NOTIFICATION_FOOTER):
         return True
     return _RUNTIME_NOTICE_RE.match(stripped) is not None or stripped.startswith(_RUNTIME_NOTICE_PREFIXES)
@@ -1800,8 +1817,11 @@ def sanitize_card_sender(raw_label: str) -> str:
 # The host expands these anywhere in the card, including the sender label
 # (agent/context_references.py). Built-ins are file/folder/git/url/diff/staged.
 # A registered provider is any @word:value the built-in pattern did not claim.
+# ``(?<!@)`` pins each attempt to the start of an ``@`` run: any match inside a run is
+# also found at its start, so skipping mid-run positions preserves semantics and keeps
+# scanning linear (no per-character retry across a long run).
 _DIRECTIVE_RE = re.compile(
-    r"@+(file|folder|diff|git|url):|@+(diff|staged)\b|@+([a-zA-Z][a-zA-Z0-9_-]*):",
+    r"(?<!@)@+(file|folder|diff|git|url):|(?<!@)@+(diff|staged)\b|(?<!@)@+([a-zA-Z][a-zA-Z0-9_-]*):",
     re.IGNORECASE,
 )
 

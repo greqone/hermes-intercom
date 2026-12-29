@@ -150,12 +150,12 @@ def test_same_request_id_inflight_duplicate_is_refused_and_consumes_nothing(tmp_
     first = _finish(thread, box)
     assert first["ok"] is True and first["status"] == "scheduled"
     assert first["request_id"] == "req-same"
-    assert [entry[3] for entry in _entries(home)] == ["req-same"]
+    assert len(_entries(home)) == 1
     assert len(ctx.injected) == 1 and len(ctx.calls) == 1
     replay = send(ctx, target=TARGET, message="same body", request_id="req-same")
     assert replay["ok"] is True and replay.get("replayed") is True
     assert len(ctx.injected) == 1
-    assert [entry[3] for entry in _entries(home)] == ["req-same"]
+    assert len(_entries(home)) == 1
 
 
 def test_same_request_id_inflight_conflicting_body_is_refused(tmp_path: Path) -> None:
@@ -177,7 +177,7 @@ def test_same_request_id_inflight_conflicting_body_is_refused(tmp_path: Path) ->
     after = send(ctx, target=TARGET, message="second body", request_id="req-conflict")
     assert after["ok"] is False and after["error"] == "request_conflict"
     assert len(ctx.injected) == 1
-    assert [entry[3] for entry in _entries(home)] == ["req-conflict"]
+    assert len(_entries(home)) == 1
 
 
 def test_same_request_id_barrier_race_has_one_delivery(tmp_path: Path) -> None:
@@ -215,7 +215,7 @@ def test_same_request_id_barrier_race_has_one_delivery(tmp_path: Path) -> None:
     losers = [o for o in outcomes if not o["ok"]]
     assert len(winners) == 1, outcomes
     assert len(losers) == 1 and losers[0]["error"] == "request_in_flight", outcomes
-    assert [entry[3] for entry in _entries(home)] == ["req-race"]
+    assert len(_entries(home)) == 1
     assert len(delivery._OPERATIONS) == 1
 
 
@@ -240,7 +240,7 @@ def test_same_id_retry_after_concurrent_failure_is_not_stuck(tmp_path: Path) -> 
     retry = send(ctx, target=TARGET, message="flaky body", request_id="req-flaky")
     assert retry["ok"] is True and not retry.get("replayed")
     assert len(ctx.injected) == 1
-    assert [entry[3] for entry in _entries(home)] == ["req-flaky"]
+    assert len(_entries(home)) == 1
 
 
 # --- different request_ids, concurrent sends --------------------------------
@@ -260,7 +260,8 @@ def test_different_request_ids_deliver_while_first_is_in_flight(tmp_path: Path) 
     assert first["ok"] is True and first["request_id"] == "req-one"
     assert sorted(call["body"] for call in ctx.calls) == ["body one", "body two"]
     assert len(ctx.injected) == 2
-    assert sorted(entry[3] for entry in _entries(home)) == ["req-one", "req-two"]
+    assert len(_entries(home)) == 2
+    assert len({entry[3] for entry in _entries(home)}) == 2
     assert len(delivery._OPERATIONS) == 2
 
 
@@ -280,7 +281,7 @@ def test_different_request_ids_same_body_concurrently_deliver_once(tmp_path: Pat
     first = _finish(thread, box)
     assert first["ok"] is True
     assert len(ctx.injected) == 1
-    assert [entry[3] for entry in _entries(home)] == ["req-a"]
+    assert len(_entries(home)) == 1
     again = send(ctx, target=TARGET, message="identical body", request_id="req-b")
     assert again["ok"] is False and again["error"] == "duplicate_message"
     assert len(ctx.injected) == 1
@@ -301,7 +302,8 @@ def test_concurrent_distinct_ids_never_exceed_burst_limit(tmp_path: Path) -> Non
     assert [o["error"] for o in limited] == ["rate_limited"] * 3
     assert len({o["request_id"] for o in accepted}) == 3
     assert len(ctx.injected) == 3
-    assert sorted(entry[3] for entry in _entries(home)) == sorted(o["request_id"] for o in accepted)
+    assert len(_entries(home)) == 3
+    assert len({entry[3] for entry in _entries(home)}) == 3
     assert len(delivery._OPERATIONS) == 3
 
 
@@ -327,7 +329,7 @@ def test_concurrent_retries_do_not_spend_extra_slots(tmp_path: Path) -> None:
     )
     assert all(o["ok"] is True and o.get("replayed") is True for o in replayed)
     assert len(ctx.injected) == 1
-    assert [entry[3] for entry in _entries(home)] == ["req-once"]
+    assert len(_entries(home)) == 1
     other = send(ctx, target=TARGET, message="another body", request_id="req-other")
     assert other["ok"] is False and other["error"] == "rate_limited"
     assert len(ctx.injected) == 1 and len(delivery._OPERATIONS) == 1
@@ -360,7 +362,7 @@ def test_rollback_at_same_timestamp_keeps_concurrent_delivery(
         assert failed["ok"] is False and failed["error"] == fault
         assert "req-fail" not in delivery._OPERATIONS
         entries = _entries(home)
-        assert [entry[3] for entry in entries] == ["req-ok"]
+        assert len(entries) == 1
         assert all(entry[0] == 500.0 for entry in entries)
         assert _bucket_key(home) in delivery._BUCKET_HORIZON
         if fault == "route_unverified":
@@ -380,7 +382,7 @@ def test_rollback_at_same_timestamp_keeps_concurrent_delivery(
     assert len(ctx.injected) == 1
     # The delivered operation's reservation survives at the shared timestamp.
     entries = _entries(home)
-    assert [entry[3] for entry in entries] == ["req-ok"] and entries[0][0] == 500.0
+    assert len(entries) == 1 and entries[0][0] == 500.0
     assert send(ctx, target=TARGET, message="delivered body", request_id="req-dup")["error"] == "duplicate_message"
     # The rolled-back operation left no dedup entry and no claim: the same id and body
     # are judged fresh and take the second burst slot instead of meeting a stale refusal.
@@ -388,7 +390,8 @@ def test_rollback_at_same_timestamp_keeps_concurrent_delivery(
     retried = send(ctx, target=TARGET, message="blocked body", request_id="req-fail")
     assert retried["ok"] is True and not retried.get("replayed")
     entries = _entries(home)
-    assert sorted(entry[3] for entry in entries) == ["req-fail", "req-ok"]
+    assert len(entries) == 2
+    assert len({entry[3] for entry in entries}) == 2
     assert all(entry[0] == 500.0 for entry in entries)
     # Both slots are now spent, so a third distinct operation is rate limited.
     third = send(ctx, target=TARGET, message="third body", request_id="req-third")
@@ -422,7 +425,8 @@ def test_concurrent_refusals_roll_back_every_reservation(tmp_path: Path, monkeyp
     second = send(ctx, target=TARGET, message="second body", request_id="req-second")
     assert recovered["ok"] is True and second["ok"] is True
     entries = _entries(home)
-    assert sorted(entry[3] for entry in entries) == ["req-recovered", "req-second"]
+    assert len(entries) == 2
+    assert len({entry[3] for entry in entries}) == 2
     assert all(entry[0] == 700.0 for entry in entries)
     assert send(ctx, target=TARGET, message="recovered body", request_id="req-dup")["error"] == "duplicate_message"
     assert send(ctx, target=TARGET, message="other body", request_id="req-other")["error"] == "rate_limited"

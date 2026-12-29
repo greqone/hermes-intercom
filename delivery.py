@@ -551,11 +551,15 @@ def _recent_sends_for(
     return visible, retained
 
 
-def _rollback_reservation(bucket_key: tuple[str, str], request_id: str) -> None:
-    """Release only this unsent operation's history; caller holds ``_LOCK``."""
+def _rollback_reservation(bucket_key: tuple[str, str], attempt_token: str) -> None:
+    """Release only this attempt's unsent counter slot; caller holds ``_LOCK``.
+
+    The counter identity is per admission attempt, so a refusal after a request id was
+    reused cannot erase an earlier attempt's retained history for the same public id.
+    """
     remaining = [
         entry for entry in _RECENT_SENDS.get(bucket_key, [])
-        if not (len(entry) > 3 and entry[3] == request_id)
+        if not (len(entry) > 3 and entry[3] == attempt_token)
     ]
     if remaining:
         _RECENT_SENDS[bucket_key] = remaining
@@ -667,21 +671,26 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
         )
 
     target_arg = _sanitize_utf8(raw_target or "").strip()
-    message_body = _sanitize_utf8(raw_message or "")
+    raw_body = raw_message or ""
     expect_reply = _parse_bool(params.get("expect_reply", False), False)
-    sender_label_override = _sanitize_label_override(_sanitize_utf8(raw_label or ""))
 
     if not target_arg:
         return _json({"ok": False, "error": "missing_target", "message": "target is required"})
-    if not message_body.strip() or not store.body_has_visible_content(store.sanitize_body_text(message_body)):
+    if not raw_body.strip():
         return _json({"ok": False, "error": "empty_message", "message": "message must not be empty"})
-    if len(message_body) > _MESSAGE_MAX_CHARS:
+    # Bound the body before any body sanitation runs, so oversized input is refused
+    # without passing through the sanitizer at all.
+    if len(raw_body) > _MESSAGE_MAX_CHARS:
         return _json({
             "ok": False,
             "error": "message_too_large",
             "message": f"message exceeds {_MESSAGE_MAX_CHARS} characters.",
             "max_chars": _MESSAGE_MAX_CHARS,
         })
+    message_body = _sanitize_utf8(raw_body)
+    sender_label_override = _sanitize_label_override(_sanitize_utf8(raw_label or ""))
+    if not store.body_has_visible_content(store.sanitize_body_text(message_body)):
+        return _json({"ok": False, "error": "empty_message", "message": "message must not be empty"})
     if ctx is None or not hasattr(ctx, "inject_message"):
         return _json(
             {
@@ -899,6 +908,12 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
         })
     send_token = (home_key, supplied_request) if supplied_request else (home_key, uuid.uuid4().hex)
     public_request = supplied_request or send_token[1]
+    # ``public_request`` is the public replay key: a retained operation answers retries
+    # under it. The counter identity is per admission attempt, because an expired or
+    # capacity-evicted request id can be reused as new work while the earlier attempt's
+    # history still sits inside a longer dedup or burst window, and a refusal may release
+    # only its own slot.
+    attempt_token = uuid.uuid4().hex
     identity = "\n".join((
         str(resolved["session_id"]), target_key, caller_sid, str(bool(expect_reply)), message_body,
     ))
@@ -956,7 +971,8 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
         _evict_stale_send_buckets(now_mono)
         history, retained = _recent_sends_for(bucket_key, now_mono, keep_win)
         if dedup_win > 0 and any(
-            sender == caller_sid and d == digest and (now_mono - ts) < dedup_win and tok != public_request
+            sender == caller_sid and d == digest and (now_mono - ts) < dedup_win
+            and tok != attempt_token
             for ts, sender, d, tok in history
         ):
             if prior is None:
@@ -970,12 +986,13 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
                     "message": f"Identical message already sent to {resolved['session_id']} within {dedup_win}s.",
                 }
             )
-        # Burst counts operations, not attempts: a retry of one request_id must not spend a second
-        # slot, and it must still be deliverable when the window is already full (D04).
+        # Burst counts admitted attempts, not public ids: a retry of a retained operation
+        # replays above and never reaches here, while a reused request id whose operation
+        # expired or was evicted is new work and must spend its own slot (D04).
         seen_tokens = {
             tok for ts, _sender, _d, tok in history if tok and (now_mono - ts) < burst_win
         }
-        if send_token[1] not in seen_tokens and len(seen_tokens) >= max_per_win:
+        if attempt_token not in seen_tokens and len(seen_tokens) >= max_per_win:
             if prior is None:
                 _OPERATIONS.pop(send_token, None)
             if bucket_key not in _RECENT_SENDS:
@@ -987,8 +1004,8 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
                     "message": f"Rate limit reached: {max_per_win} messages to {resolved['session_id']} within {burst_win}s.",
                 }
             )
-        if not any(tok == public_request for _ts, _sender, _d, tok in retained):
-            retained.append((now_mono, caller_sid, digest, public_request))
+        if not any(tok == attempt_token for _ts, _sender, _d, tok in retained):
+            retained.append((now_mono, caller_sid, digest, attempt_token))
         _RECENT_SENDS[bucket_key] = retained
         while len(_RECENT_SENDS) > _RECENT_SENDS_MAX_BUCKETS:
             oldest = min(
@@ -1032,14 +1049,14 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
                     sid_to_key, key_to_entry = store._load_routing_map(con, home) if has_index else ({}, {})
                 finally:
                     con.close()
-            except sqlite3.Error:
+            except (sqlite3.Error, store.StoreReadError):
                 # The claim was taken and nothing was sent. Leaving it makes every later retry
                 # say request_in_flight forever (R5-D03). Release it and say the store failed.
                 with _LOCK:
                     held = _OPERATIONS.get(send_token)
                     if held and not held.get("delivered"):
                         _OPERATIONS.pop(send_token, None)
-                        _rollback_reservation(bucket_key, public_request)
+                        _rollback_reservation(bucket_key, attempt_token)
                     elif held is not None:
                         held.pop("_inflight", None)
                 return _json({
@@ -1065,7 +1082,7 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             held = _OPERATIONS.get(send_token)
             if held and not held.get("delivered"):
                 _OPERATIONS.pop(send_token, None)
-                _rollback_reservation(bucket_key, public_request)
+                _rollback_reservation(bucket_key, attempt_token)
             elif held is not None:
                 held.pop("_inflight", None)
         return _json({
@@ -1098,7 +1115,7 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
     if not accepted:
         with _LOCK:
             _OPERATIONS.pop(send_token, None)
-            _rollback_reservation(bucket_key, public_request)
+            _rollback_reservation(bucket_key, attempt_token)
         return _json({
             "ok": False, "error": "injection_refused", "request_id": public_request,
             "target_session_id": resolved["session_id"], "target_session_key": target_key,

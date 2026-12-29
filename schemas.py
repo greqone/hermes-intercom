@@ -15,9 +15,10 @@ SESSION_LIST_SCHEMA: dict = {
         "A route does not guarantee that a dormant target is currently injectable. When the "
         "profile stores more than one sessions.user_id, results are limited to the caller "
         "identified by the host; a missing caller id returns user_boundary and lists nothing. "
-        "The result also returns truncated: true when it hit the requested limit or the bounded "
-        "scan cap, so more matching sessions may exist; narrow query/source or raise limit "
-        "instead of treating a truncated list as complete."
+        "The result also returns truncated: true only when an additional matching session exists "
+        "beyond the requested limit or the bounded scan cap cut the scan, so more matching "
+        "sessions may exist; returning exactly limit matches is not truncated. Narrow "
+        "query/source or raise limit instead of treating a truncated list as complete."
     ),
     "parameters": {
         "type": "object",
