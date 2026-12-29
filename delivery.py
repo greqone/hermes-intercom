@@ -395,6 +395,7 @@ def tool_session_list(args: dict[str, Any] | None, *, ctx: Any = None, session_i
     caller_key = store.calling_session_key()
     caller_user = store.calling_user_id()
 
+    truncated_box: list[bool] = [False]
     try:
         sessions = store.query_sessions(
             home,
@@ -407,6 +408,7 @@ def tool_session_list(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             limit=_pos_int(params.get("limit"), 20, minimum=1, maximum=100),
             include_cron=_parse_bool(params.get("include_cron", False), False),
             include_archived=_parse_bool(params.get("include_archived", False), False),
+            _truncated=truncated_box,
         )
     except store.UserBoundaryError:
         return _json({
@@ -429,6 +431,7 @@ def tool_session_list(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             "current_session_id": str(session_id or ""),
             "current_session_key": caller_key,
             "count": len(sessions),
+            "truncated": bool(truncated_box[0]),
             "sessions": sessions,
         }
     )

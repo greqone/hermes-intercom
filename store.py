@@ -393,13 +393,16 @@ def query_sessions(
     _max_limit: int = 100,
     _with_internal: bool = False,
     _shared: list[bool] | None = None,
+    _truncated: list[bool] | None = None,
 ) -> list[dict[str, Any]]:
     """List addressable sessions from a read-only ``state.db``.
 
     The query is bounded (``LIMIT max(500, min(max_limit*5, 10000))``) so a 50k-row store never
     materializes every row, and every optional column is projected as ``NULL`` when absent.
     ``_with_internal`` adds the private ``_archived``/``_cron``/``_active`` markers used by
-    :func:`resolve_target`; they never reach tool output.
+    :func:`resolve_target`; they never reach tool output. ``_truncated`` is an optional one-slot
+    output box: true when the result hit ``limit`` with more matches left or when the bounded raw
+    scan reached its cap, so the list is known to be incomplete.
 
     Pass ``caller_user_id`` (including ``""``) to enforce the per-user boundary. When the
     profile has more than one principal and the caller id is empty, this raises
@@ -407,6 +410,11 @@ def query_sessions(
     sessions whose ``user_id`` equals that principal. ``None`` leaves the boundary to
     the caller (the resolver still returns every match).
     """
+    if _truncated is not None:
+        if _truncated:
+            _truncated[0] = False
+        else:
+            _truncated.append(False)
     db_path = Path(home) / "state.db"
     if not db_path.is_file():
         return []
@@ -414,8 +422,8 @@ def query_sessions(
     max_limit = max(1, _safe_int(_max_limit, 100))
     limit = max(1, min(_safe_int(limit, 20), max_limit))
     sql_limit = max(500, min(max_limit * 5, 10000))
-    q_norm = (query or "").strip().lower()
-    src_norm = (source or "").strip().lower()
+    q_norm = (query or "").strip().casefold()
+    src_norm = (source or "").strip().casefold()
 
     con: sqlite3.Connection | None = None
     rows: list[Any] = []
@@ -443,19 +451,31 @@ def query_sessions(
                 ", (SELECT s2.end_reason FROM sessions s2 WHERE s2.id = sessions.parent_session_id)"
                 " AS parent_end_reason"
             )
-        order = ""
-        if "last_activity_at" in colset and "started_at" in colset:
-            order = " ORDER BY COALESCE(last_activity_at, started_at, 0) DESC"
-        elif "last_activity_at" in colset:
-            order = " ORDER BY COALESCE(last_activity_at, 0) DESC"
-        elif "started_at" in colset:
-            order = " ORDER BY COALESCE(started_at, 0) DESC"
+        def _activity_sql(col: str) -> str:
+            cast = f"CAST(COALESCE({col}, 0) AS REAL)"
+            return (
+                f"(CASE WHEN {cast} > 0 AND {cast} < 1e308 THEN {cast} ELSE NULL END)"
+            )
+
+        activity_parts: list[str] = []
+        if "last_activity_at" in colset:
+            activity_parts.append(_activity_sql("last_activity_at"))
+        if "started_at" in colset:
+            activity_parts.append(_activity_sql("started_at"))
+        if activity_parts:
+            # Same fallback as the Python pass: positive last_activity_at, else positive
+            # started_at, else 0. ``id`` gives ties a deterministic order across LIMIT runs.
+            order = (
+                " ORDER BY COALESCE(" + ", ".join(activity_parts) + ", 0) DESC, id ASC"
+            )
+        else:
+            order = " ORDER BY id ASC"
         # F10: subagents and cron rows used to fill the window before any filtering, so a busy
         # profile returned an empty list. Exclude them in SQL; the Python pass stays as a backstop.
         where_parts: list[str] = []
         if q_norm or src_norm:
             # Filter before LIMIT: unrelated recent sessions must not hide an old match.
-            # Python's Unicode lower agrees with the public matching pass, unlike SQLite lower.
+            # Python's Unicode casefold agrees with the public matching pass, unlike SQLite lower.
             def matches(sid, title, row_source, cwd, stored_key):
                 sid, title, row_source, cwd, stored_key = (
                     str(value or "") for value in (sid, title, row_source, cwd, stored_key)
@@ -463,31 +483,47 @@ def query_sessions(
                 skey = sid_to_key.get(sid) or stored_key.strip()
                 if not skey and sid.startswith("local-"):
                     skey = f"agent:{ns}:local:dm:{sid}"
-                if src_norm and row_source.strip().lower() != src_norm:
+                if src_norm and row_source.strip().casefold() != src_norm:
                     return 0
-                return int(not q_norm or q_norm in " ".join(
-                    (sid, _root_from_key(skey), title, row_source, cwd, skey)
-                ).lower())
+                root_sid = sid
+                if skey and ":local:dm:local-" in skey:
+                    root_sid = skey.rsplit(":", 1)[-1]
+                haystack = " ".join((sid, root_sid, title, row_source, cwd, skey)).casefold()
+                return int(not q_norm or q_norm in haystack)
             con.create_function("intercom_matches", 5, matches)
             fields = [col if col in colset else "NULL" for col in ("id", "title", "source", "cwd", "session_key")]
             where_parts.append(f"intercom_matches({', '.join(fields)}) = 1")
         if "source" in colset:
             excluded = "'subagent'" if include_cron else "'subagent', 'cron'"
-            where_parts.append(f"lower(COALESCE(source, '')) NOT IN ({excluded})")
+            where_parts.append(f"lower(TRIM(COALESCE(source, ''))) NOT IN ({excluded})")
         if not include_cron:
             where_parts.append("lower(id) NOT LIKE 'cron\\_%' ESCAPE '\\'")
         if "title" in colset:
-            where_parts.append("COALESCE(title, '') NOT LIKE 'Subagent:%'")
+            where_parts.append("lower(TRIM(COALESCE(title, ''))) NOT LIKE 'subagent:%'")
         if "end_reason" in colset:
             # S-R05: a profile full of compression ancestors used to fill the window, so the
             # older live session was read and then discarded. Exclude them before the LIMIT.
             quoted = ", ".join(f"'{reason}'" for reason in sorted(_COMPRESSED_END_REASONS))
-            where_parts.append(f"lower(COALESCE(end_reason, '')) NOT IN ({quoted})")
+            where_parts.append(f"lower(TRIM(COALESCE(end_reason, ''))) NOT IN ({quoted})")
         if not include_archived:
             if "archived" in colset:
                 where_parts.append("COALESCE(archived, 0) = 0")
             if "hidden" in colset:
                 where_parts.append("COALESCE(hidden, 0) = 0")
+        if not include_cron:
+            # Rows the Python pass drops as empty (message_count 0 and no title) used to fill
+            # the whole raw window, hiding every older valid session before it was read.
+            if "message_count" in colset and "title" in colset:
+                where_parts.append(
+                    "NOT (CAST(COALESCE(message_count, 0) AS INTEGER) = 0 "
+                    "AND COALESCE(title, '') = '')"
+                )
+            elif "message_count" in colset:
+                where_parts.append("CAST(COALESCE(message_count, 0) AS INTEGER) != 0")
+            elif "title" in colset:
+                where_parts.append("COALESCE(title, '') != ''")
+            else:
+                where_parts.append("0 = 1")
         sql_params: list[Any] = []
         if bound_principal and "user_id" in colset:
             # Before LIMIT, so another user's recent rows cannot fill the window.
@@ -496,8 +532,11 @@ def query_sessions(
         where_sql = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
         rows = con.execute(
             f"SELECT {select_list} FROM sessions{where_sql}{order} LIMIT ?",
-            (*sql_params, sql_limit),
+            (*sql_params, sql_limit + 1),
         ).fetchall()
+        scan_capped = len(rows) > sql_limit
+        if scan_capped:
+            rows = rows[:sql_limit]
     except sqlite3.Error as exc:
         raise StoreReadError(str(exc)) from exc
     finally:
@@ -512,17 +551,17 @@ def query_sessions(
             continue
         title = str(_row_get(r, "title") or "")
         row_source = str(_row_get(r, "source") or "")
-        if row_source.strip().lower() == "subagent" or title.strip().startswith("Subagent:"):
+        if row_source.strip().casefold() == "subagent" or title.strip().casefold().startswith("subagent:"):
             # Subagents are private work of a parent turn, never an intercom target.
             continue
-        if str(_row_get(r, "end_reason") or "").strip().lower() in _COMPRESSED_END_REASONS:
+        if str(_row_get(r, "end_reason") or "").strip().casefold() in _COMPRESSED_END_REASONS:
             # Superseded compression segment: still reachable through resolve_target's alias tier.
             continue
         archived = _safe_int(_row_get(r, "archived"), 0)
         hidden = _safe_int(_row_get(r, "hidden"), 0)
         if not include_archived and (archived != 0 or hidden != 0):
             continue
-        is_cron = row_source.strip().lower() == "cron" or sid.startswith("cron_")
+        is_cron = row_source.strip().casefold() == "cron" or sid.casefold().startswith("cron_")
         if not include_cron and is_cron:
             continue
         msg_count = _safe_int(_row_get(r, "message_count"), 0)
@@ -547,6 +586,8 @@ def query_sessions(
         last_active = _safe_float(_row_get(r, "last_activity_at"), 0.0)
         if last_active <= 0.0:
             last_active = _safe_float(_row_get(r, "started_at"), 0.0)
+        if last_active <= 0.0:
+            last_active = 0.0
         is_self = bool(
             (caller_session_id and caller_session_id in (sid, root_sid))
             or (caller_session_key and skey and skey == caller_session_key)
@@ -577,16 +618,17 @@ def query_sessions(
             continue
 
         dedup_key = skey or sid
-        rank = (item_active, last_active)
-        if dedup_key not in by_route or rank >= route_rank.get(dedup_key, (False, 0.0)):
+        rank = (item_active, last_active, sid)
+        if dedup_key not in by_route or rank >= route_rank.get(dedup_key, (False, 0.0, "")):
             by_route[dedup_key] = item
             route_rank[dedup_key] = rank
 
-    items = sorted(by_route.values(), key=lambda x: x["last_activity_at"], reverse=True)
+    items = sorted(by_route.values(), key=lambda x: (-x["last_activity_at"], x["session_id"]))
 
+    truncated = scan_capped
     filtered: list[dict[str, Any]] = []
     for item in items:
-        if src_norm and item["source"].strip().lower() != src_norm:
+        if src_norm and item["source"].strip().casefold() != src_norm:
             continue
         if q_norm:
             haystack = " ".join(
@@ -598,13 +640,19 @@ def query_sessions(
                     item["cwd"],
                     item["session_key"],
                 ]
-            ).lower()
+            ).casefold()
             if q_norm not in haystack:
                 continue
-        filtered.append(item)
         if len(filtered) >= limit:
+            truncated = True
             break
+        filtered.append(item)
 
+    if _truncated is not None:
+        if _truncated:
+            _truncated[0] = truncated
+        else:
+            _truncated.append(truncated)
     if _with_internal:
         return filtered
     return [{k: v for k, v in item.items() if not k.startswith("_")} for item in filtered]
