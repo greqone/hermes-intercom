@@ -14,7 +14,10 @@ SESSION_LIST_SCHEMA: dict = {
         "`agent:<namespace>:local:dm:<session_id>`; an unverified route is refused. "
         "A route does not guarantee that a dormant target is currently injectable. When the "
         "profile stores more than one sessions.user_id, results are limited to the caller "
-        "identified by the host; a missing caller id returns user_boundary and lists nothing."
+        "identified by the host; a missing caller id returns user_boundary and lists nothing. "
+        "The result also returns truncated: true when it hit the requested limit or the bounded "
+        "scan cap, so more matching sessions may exist; narrow query/source or raise limit "
+        "instead of treating a truncated list as complete."
     ),
     "parameters": {
         "type": "object",
@@ -57,7 +60,15 @@ SESSION_SEND_SCHEMA: dict = {
         "dormant targets or bypass an injection refusal. Shows an attributed native notice in "
         "Hermes Desktop and enforces hop, duplicate and rate guards. When the profile stores "
         "more than one sessions.user_id, a target for a different or unknown user returns "
-        "cross_user_refused and is not injected. A missing host caller id returns user_boundary."
+        "cross_user_refused and is not injected. A missing host caller id returns user_boundary. "
+        "Success is status scheduled with delivery_method inject_message and mounted_dormant "
+        "false: the host accepted scheduling, not proof of execution, completion or durable "
+        "delivery. injection_unconfirmed means the injection API raised an exception or returned "
+        "a non-boolean, so the outcome is uncertain and the turn may already have landed: check "
+        "the target's history before resending and never blind-repeat. An explicit False or "
+        "refused result is injection_refused: a refusal, not proof that the target is dormant "
+        "and never permission to mount or inject it. Retry identity, duplicate and rate-limit "
+        "counters are process-local and bounded to 4096 entries; restart clears them."
     ),
     "parameters": {
         "type": "object",
@@ -89,7 +100,11 @@ SESSION_SEND_SCHEMA: dict = {
                     "body, expect_reply and exact target_session_id from the first result. A retained "
                     "accepted operation replays its outcome without another injection. A changed body "
                     "or unrelated sender/target conflicts. State is process-local and bounded to 4096 "
-                    "entries; completed entries are evictable under pressure. After eviction or restart, "
+                    "operations; a settled request is retained for 120 seconds after settlement "
+                    "unless a successful entry is evicted earlier under capacity pressure, while "
+                    "active calls are protected and uncertain results are protected until expiry. "
+                    "Duplicate and rate-limit counters are also process-local and bounded to 4096 "
+                    "target buckets; restart clears all of them. After eviction, expiry or restart, "
                     "check target history before resending. This is not an exactly-once guarantee. "
                     "Omit this only for genuinely new work."
                 ),
