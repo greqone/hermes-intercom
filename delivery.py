@@ -353,11 +353,9 @@ def on_pre_llm_call(
     if not sid:
         return None
     text = _message_text(user_message)
-    # Missing input and pure synthetic summaries cannot establish a fresh human turn.
-    if not text.strip() or (
-        text.lstrip().startswith("[CONTEXT COMPACTION — REFERENCE ONLY]")
-        and store._unwrap_carrier(text) == text
-    ):
+    # Missing input, pure summaries in any host carrier, continuation placeholders and ordinary
+    # runtime notices cannot establish a fresh human turn.
+    if store.is_synthetic_turn_text(text):
         return None
     hop, sender_max_hops = _parse_intercom_tag(text)
     home_key = str(store.resolve_home(ctx)) if ctx is not None else ""
