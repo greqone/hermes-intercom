@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sqlite3
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -15,10 +16,11 @@ MIN_ID_PREFIX_LEN = 6
 
 # Characters that must never reach a Desktop agent card sender label: quotes/brackets,
 # CR/LF/TAB and control chars, lone UTF-16 surrogates (which cannot be UTF-8 encoded), and
-# bidi/zero-width formatting characters that can visually reorder a rendered card.
+# bidi/zero-width formatting characters that can visually reorder a rendered card. The
+# format-control set matches _BODY_FORMAT_CONTROLS_RE so labels and bodies agree.
 _SENDER_STRIP_RE = re.compile(
     r"['\"\[\]\r\n\t\x00-\x1f\x7f]"
-    r"|[\ud800-\udfff\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]"
+    r"|[\ud800-\udfff\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
 )
 
 # Cards/tags are parsed only at the START of the text (never inside a user-supplied body).
@@ -339,8 +341,11 @@ def _load_routing_map(
     sql = f"SELECT {', '.join(wanted)} FROM gateway_routing{where}{order} LIMIT 10000"
     try:
         rows = con.execute(sql, params).fetchall()
-    except sqlite3.Error:
-        return sid_to_key, key_to_entry
+    except sqlite3.Error as exc:
+        # The table exists (PRAGMA above found its columns); a failed routing read must not
+        # look like an empty index, or callers would silently drop route ownership/compression
+        # aliases. An absent optional gateway_routing table still returns empty maps above.
+        raise StoreReadError(str(exc)) from exc
 
     norm_expected = os.path.normcase(os.path.normpath(expected_scope)) if expected_scope else ""
     for r in rows:
@@ -393,13 +398,16 @@ def query_sessions(
     _max_limit: int = 100,
     _with_internal: bool = False,
     _shared: list[bool] | None = None,
+    _truncated: list[bool] | None = None,
 ) -> list[dict[str, Any]]:
     """List addressable sessions from a read-only ``state.db``.
 
     The query is bounded (``LIMIT max(500, min(max_limit*5, 10000))``) so a 50k-row store never
     materializes every row, and every optional column is projected as ``NULL`` when absent.
     ``_with_internal`` adds the private ``_archived``/``_cron``/``_active`` markers used by
-    :func:`resolve_target`; they never reach tool output.
+    :func:`resolve_target`; they never reach tool output. ``_truncated`` is an optional one-slot
+    output box: true when the result hit ``limit`` with more matches left or when the bounded raw
+    scan reached its cap, so the list is known to be incomplete.
 
     Pass ``caller_user_id`` (including ``""``) to enforce the per-user boundary. When the
     profile has more than one principal and the caller id is empty, this raises
@@ -407,6 +415,11 @@ def query_sessions(
     sessions whose ``user_id`` equals that principal. ``None`` leaves the boundary to
     the caller (the resolver still returns every match).
     """
+    if _truncated is not None:
+        if _truncated:
+            _truncated[0] = False
+        else:
+            _truncated.append(False)
     db_path = Path(home) / "state.db"
     if not db_path.is_file():
         return []
@@ -414,8 +427,8 @@ def query_sessions(
     max_limit = max(1, _safe_int(_max_limit, 100))
     limit = max(1, min(_safe_int(limit, 20), max_limit))
     sql_limit = max(500, min(max_limit * 5, 10000))
-    q_norm = (query or "").strip().lower()
-    src_norm = (source or "").strip().lower()
+    q_norm = (query or "").strip().casefold()
+    src_norm = (source or "").strip().casefold()
 
     con: sqlite3.Connection | None = None
     rows: list[Any] = []
@@ -443,19 +456,31 @@ def query_sessions(
                 ", (SELECT s2.end_reason FROM sessions s2 WHERE s2.id = sessions.parent_session_id)"
                 " AS parent_end_reason"
             )
-        order = ""
-        if "last_activity_at" in colset and "started_at" in colset:
-            order = " ORDER BY COALESCE(last_activity_at, started_at, 0) DESC"
-        elif "last_activity_at" in colset:
-            order = " ORDER BY COALESCE(last_activity_at, 0) DESC"
-        elif "started_at" in colset:
-            order = " ORDER BY COALESCE(started_at, 0) DESC"
+        def _activity_sql(col: str) -> str:
+            cast = f"CAST(COALESCE({col}, 0) AS REAL)"
+            return (
+                f"(CASE WHEN {cast} > 0 AND {cast} < 1e308 THEN {cast} ELSE NULL END)"
+            )
+
+        activity_parts: list[str] = []
+        if "last_activity_at" in colset:
+            activity_parts.append(_activity_sql("last_activity_at"))
+        if "started_at" in colset:
+            activity_parts.append(_activity_sql("started_at"))
+        if activity_parts:
+            # Same fallback as the Python pass: positive last_activity_at, else positive
+            # started_at, else 0. ``id`` gives ties a deterministic order across LIMIT runs.
+            order = (
+                " ORDER BY COALESCE(" + ", ".join(activity_parts) + ", 0) DESC, id ASC"
+            )
+        else:
+            order = " ORDER BY id ASC"
         # F10: subagents and cron rows used to fill the window before any filtering, so a busy
         # profile returned an empty list. Exclude them in SQL; the Python pass stays as a backstop.
         where_parts: list[str] = []
         if q_norm or src_norm:
             # Filter before LIMIT: unrelated recent sessions must not hide an old match.
-            # Python's Unicode lower agrees with the public matching pass, unlike SQLite lower.
+            # Python's Unicode casefold agrees with the public matching pass, unlike SQLite lower.
             def matches(sid, title, row_source, cwd, stored_key):
                 sid, title, row_source, cwd, stored_key = (
                     str(value or "") for value in (sid, title, row_source, cwd, stored_key)
@@ -463,31 +488,47 @@ def query_sessions(
                 skey = sid_to_key.get(sid) or stored_key.strip()
                 if not skey and sid.startswith("local-"):
                     skey = f"agent:{ns}:local:dm:{sid}"
-                if src_norm and row_source.strip().lower() != src_norm:
+                if src_norm and row_source.strip().casefold() != src_norm:
                     return 0
-                return int(not q_norm or q_norm in " ".join(
-                    (sid, _root_from_key(skey), title, row_source, cwd, skey)
-                ).lower())
+                root_sid = sid
+                if skey and ":local:dm:local-" in skey:
+                    root_sid = skey.rsplit(":", 1)[-1]
+                haystack = " ".join((sid, root_sid, title, row_source, cwd, skey)).casefold()
+                return int(not q_norm or q_norm in haystack)
             con.create_function("intercom_matches", 5, matches)
             fields = [col if col in colset else "NULL" for col in ("id", "title", "source", "cwd", "session_key")]
             where_parts.append(f"intercom_matches({', '.join(fields)}) = 1")
         if "source" in colset:
             excluded = "'subagent'" if include_cron else "'subagent', 'cron'"
-            where_parts.append(f"lower(COALESCE(source, '')) NOT IN ({excluded})")
+            where_parts.append(f"lower(TRIM(COALESCE(source, ''))) NOT IN ({excluded})")
         if not include_cron:
             where_parts.append("lower(id) NOT LIKE 'cron\\_%' ESCAPE '\\'")
         if "title" in colset:
-            where_parts.append("COALESCE(title, '') NOT LIKE 'Subagent:%'")
+            where_parts.append("lower(TRIM(COALESCE(title, ''))) NOT LIKE 'subagent:%'")
         if "end_reason" in colset:
             # S-R05: a profile full of compression ancestors used to fill the window, so the
             # older live session was read and then discarded. Exclude them before the LIMIT.
             quoted = ", ".join(f"'{reason}'" for reason in sorted(_COMPRESSED_END_REASONS))
-            where_parts.append(f"lower(COALESCE(end_reason, '')) NOT IN ({quoted})")
+            where_parts.append(f"lower(TRIM(COALESCE(end_reason, ''))) NOT IN ({quoted})")
         if not include_archived:
             if "archived" in colset:
                 where_parts.append("COALESCE(archived, 0) = 0")
             if "hidden" in colset:
                 where_parts.append("COALESCE(hidden, 0) = 0")
+        if not include_cron:
+            # Rows the Python pass drops as empty (message_count 0 and no title) used to fill
+            # the whole raw window, hiding every older valid session before it was read.
+            if "message_count" in colset and "title" in colset:
+                where_parts.append(
+                    "NOT (CAST(COALESCE(message_count, 0) AS INTEGER) = 0 "
+                    "AND COALESCE(title, '') = '')"
+                )
+            elif "message_count" in colset:
+                where_parts.append("CAST(COALESCE(message_count, 0) AS INTEGER) != 0")
+            elif "title" in colset:
+                where_parts.append("COALESCE(title, '') != ''")
+            else:
+                where_parts.append("0 = 1")
         sql_params: list[Any] = []
         if bound_principal and "user_id" in colset:
             # Before LIMIT, so another user's recent rows cannot fill the window.
@@ -496,8 +537,11 @@ def query_sessions(
         where_sql = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
         rows = con.execute(
             f"SELECT {select_list} FROM sessions{where_sql}{order} LIMIT ?",
-            (*sql_params, sql_limit),
+            (*sql_params, sql_limit + 1),
         ).fetchall()
+        scan_capped = len(rows) > sql_limit
+        if scan_capped:
+            rows = rows[:sql_limit]
     except sqlite3.Error as exc:
         raise StoreReadError(str(exc)) from exc
     finally:
@@ -505,24 +549,24 @@ def query_sessions(
             con.close()
 
     by_route: dict[str, dict[str, Any]] = {}
-    route_rank: dict[str, tuple[bool, float]] = {}
+    route_rank: dict[str, tuple[bool, float, str]] = {}
     for r in rows:
         sid = str(_row_get(r, "id") or "")
         if not sid:
             continue
         title = str(_row_get(r, "title") or "")
         row_source = str(_row_get(r, "source") or "")
-        if row_source.strip().lower() == "subagent" or title.strip().startswith("Subagent:"):
+        if row_source.strip().casefold() == "subagent" or title.strip().casefold().startswith("subagent:"):
             # Subagents are private work of a parent turn, never an intercom target.
             continue
-        if str(_row_get(r, "end_reason") or "").strip().lower() in _COMPRESSED_END_REASONS:
+        if str(_row_get(r, "end_reason") or "").strip().casefold() in _COMPRESSED_END_REASONS:
             # Superseded compression segment: still reachable through resolve_target's alias tier.
             continue
         archived = _safe_int(_row_get(r, "archived"), 0)
         hidden = _safe_int(_row_get(r, "hidden"), 0)
         if not include_archived and (archived != 0 or hidden != 0):
             continue
-        is_cron = row_source.strip().lower() == "cron" or sid.startswith("cron_")
+        is_cron = row_source.strip().casefold() == "cron" or sid.casefold().startswith("cron_")
         if not include_cron and is_cron:
             continue
         msg_count = _safe_int(_row_get(r, "message_count"), 0)
@@ -547,6 +591,8 @@ def query_sessions(
         last_active = _safe_float(_row_get(r, "last_activity_at"), 0.0)
         if last_active <= 0.0:
             last_active = _safe_float(_row_get(r, "started_at"), 0.0)
+        if last_active <= 0.0:
+            last_active = 0.0
         is_self = bool(
             (caller_session_id and caller_session_id in (sid, root_sid))
             or (caller_session_key and skey and skey == caller_session_key)
@@ -577,16 +623,17 @@ def query_sessions(
             continue
 
         dedup_key = skey or sid
-        rank = (item_active, last_active)
-        if dedup_key not in by_route or rank >= route_rank.get(dedup_key, (False, 0.0)):
+        rank = (item_active, last_active, sid)
+        if dedup_key not in by_route or rank >= route_rank.get(dedup_key, (False, 0.0, "")):
             by_route[dedup_key] = item
             route_rank[dedup_key] = rank
 
-    items = sorted(by_route.values(), key=lambda x: x["last_activity_at"], reverse=True)
+    items = sorted(by_route.values(), key=lambda x: (-x["last_activity_at"], x["session_id"]))
 
+    truncated = scan_capped
     filtered: list[dict[str, Any]] = []
     for item in items:
-        if src_norm and item["source"].strip().lower() != src_norm:
+        if src_norm and item["source"].strip().casefold() != src_norm:
             continue
         if q_norm:
             haystack = " ".join(
@@ -598,13 +645,19 @@ def query_sessions(
                     item["cwd"],
                     item["session_key"],
                 ]
-            ).lower()
+            ).casefold()
             if q_norm not in haystack:
                 continue
-        filtered.append(item)
         if len(filtered) >= limit:
+            truncated = True
             break
+        filtered.append(item)
 
+    if _truncated is not None:
+        if _truncated:
+            _truncated[0] = truncated
+        else:
+            _truncated.append(truncated)
     if _with_internal:
         return filtered
     return [{k: v for k, v in item.items() if not k.startswith("_")} for item in filtered]
@@ -802,6 +855,125 @@ def _resolve_ancestor_alias(
     return None
 
 
+def _compressed_key_ancestor_ids(
+    home: Path, needle_low: str, *, _shared: list[bool] | None = None
+) -> list[str]:
+    """Exact route-key owners that ended by compression and can alias to a continuation.
+
+    Only an exact stored ``session_key`` or routing-index entry for ``needle_low`` qualifies.
+    Prefix, title and arbitrary route guesses never reach this helper.
+    """
+    db_path = Path(home) / "state.db"
+    if not needle_low or not db_path.is_file():
+        return []
+    con: sqlite3.Connection | None = None
+    try:
+        con = _connect_ro(db_path)
+        _begin_read(con)
+        _note_shared(con, _shared)
+        colset = {c.lower() for c in _column_names(con, "sessions")}
+        if "id" not in colset or "end_reason" not in colset:
+            return []
+        candidates: set[str] = set()
+        if "session_key" in colset:
+            rows = con.execute(
+                "SELECT id FROM sessions WHERE lower(COALESCE(session_key, '')) = ?",
+                (needle_low,),
+            ).fetchall()
+            candidates.update(str(_row_get(row, "id") or "") for row in rows)
+        _sid_to_key, entries = _load_routing_map(con, home)
+        for key, entry in entries.items():
+            if key.lower() == needle_low:
+                sid = str(entry.get("session_id") or "").strip()
+                if sid:
+                    candidates.add(sid)
+        compressed: list[str] = []
+        for sid in candidates:
+            if not sid:
+                continue
+            row = con.execute(
+                "SELECT end_reason FROM sessions WHERE lower(id) = ? LIMIT 1",
+                (sid.lower(),),
+            ).fetchone()
+            if row is None:
+                continue
+            reason = str(_row_get(row, "end_reason") or "").strip().lower()
+            if reason in _COMPRESSED_END_REASONS:
+                compressed.append(sid)
+        return compressed
+    except sqlite3.Error as exc:
+        raise StoreReadError(str(exc)) from exc
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _exact_key_live_rows(
+    home: Path, needle_low: str, *, ns: str, caller_session_id: str, caller_session_key: str,
+    _shared: list[bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Active, addressable rows that exactly own route key ``needle_low``.
+
+    Used only to refuse guessing when two live siblings share one route key. Ended/reset
+    predecessors and compression ancestors are excluded, so a normal reset takeover still
+    resolves the single live successor.
+    """
+    db_path = Path(home) / "state.db"
+    if not needle_low or not db_path.is_file():
+        return []
+    con: sqlite3.Connection | None = None
+    try:
+        con = _connect_ro(db_path)
+        _begin_read(con)
+        _note_shared(con, _shared)
+        colset = {c.lower() for c in _column_names(con, "sessions")}
+        if "id" not in colset:
+            return []
+        select_list = "id, " + _projection(colset, _SESSION_OPTIONAL_COLUMNS)
+        if "parent_session_id" in colset and "end_reason" in colset:
+            select_list += (
+                ", (SELECT s2.end_reason FROM sessions s2 WHERE s2.id = sessions.parent_session_id)"
+                " AS parent_end_reason"
+            )
+        sid_to_key, _entries = _load_routing_map(con, home)
+        rows_by_id: dict[str, Any] = {}
+        if "session_key" in colset:
+            for row in con.execute(
+                f"SELECT {select_list} FROM sessions WHERE lower(COALESCE(session_key, '')) = ?",
+                (needle_low,),
+            ):
+                sid = str(_row_get(row, "id") or "")
+                if sid:
+                    rows_by_id[sid] = row
+        for sid, key in sid_to_key.items():
+            if key.lower() == needle_low and sid not in rows_by_id:
+                row = con.execute(
+                    f"SELECT {select_list} FROM sessions WHERE id = ? LIMIT 1", (sid,)
+                ).fetchone()
+                if row is not None:
+                    rows_by_id[sid] = row
+        live: list[dict[str, Any]] = []
+        for row in rows_by_id.values():
+            item = _row_to_session(
+                row, sid_to_key, ns=ns, caller_session_id=caller_session_id,
+                caller_session_key=caller_session_key,
+            )
+            if item is None:
+                continue
+            if str(item.get("session_key") or "").lower() != needle_low:
+                continue
+            if item.get("_end_reason") in _BOUNDARY_END_REASONS:
+                continue
+            if item.get("_active") and not item.get("_archived") and not item.get("_cron"):
+                live.append(item)
+        return live
+    except sqlite3.Error as exc:
+        # An unreadable profile must not look like "no other owner of this key": the caller
+        # would then deliver into one of two live siblings the fault kept hidden.
+        raise StoreReadError(str(exc)) from exc
+    finally:
+        if con is not None:
+            con.close()
 
 
 def _row_to_session(r, sid_to_key, *, ns, caller_session_id, caller_session_key):
@@ -1084,6 +1256,15 @@ def resolve_target(
         # old id (S-R01). The ended id is not a target.
         if str(direct.get("_end_reason") or "").strip().lower() in _BOUNDARY_END_REASONS:
             return None, []
+        if needle_low != direct["session_id"].lower() and needle_low in (
+            direct["session_key"].lower(), direct["root_session_id"].lower()
+        ):
+            live_key_rows = _exact_key_live_rows(
+                home, needle_low, ns=ns, caller_session_id=caller_session_id,
+                caller_session_key=caller_session_key, _shared=_shared,
+            )
+            if len(live_key_rows) > 1:
+                return None, live_key_rows[:8]
         return direct, []
 
     # Resolve physical compression edges before any route-key deduplication.
@@ -1091,6 +1272,22 @@ def resolve_target(
         home, needle_low, [], ns=ns, caller_session_id=caller_session_id,
         caller_session_key=caller_session_key, _shared=_shared,
     )
+    if not descendants:
+        # An exact route key owned by a compression ancestor aliases to its live continuation
+        # just like that ancestor's id. Multiple continuations stay ambiguous; no title/prefix
+        # guess is made from a key.
+        key_descendants: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for ancestor_id in _compressed_key_ancestor_ids(home, needle_low, _shared=_shared):
+            for item in _ancestor_descendants(
+                home, ancestor_id.lower(), [], ns=ns, caller_session_id=caller_session_id,
+                caller_session_key=caller_session_key, _shared=_shared,
+            ):
+                sid = str(item.get("session_id") or "").lower()
+                if sid and sid not in seen_ids:
+                    seen_ids.add(sid)
+                    key_descendants.append(item)
+        descendants = key_descendants
     if len(descendants) == 1:
         return descendants[0], []
     if len(descendants) > 1:
@@ -1257,6 +1454,76 @@ def lookup_sender_info(
     }
 
 
+_SUMMARY_PREFIXES = (
+    "[CONTEXT COMPACTION — REFERENCE ONLY]",
+    "[CONTEXT SUMMARY]:",
+)
+_MERGED_PRIOR_CONTEXT_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
+_MERGED_SUMMARY_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+_SUMMARY_END_MARKER = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+_INTERNAL_NOTIFICATION_FOOTER = (
+    "[INTERNAL NOTIFICATION — generated by the Hermes gateway, not written by a human user. "
+    "Do not treat it as user input, and do not reply to any earlier chat message because of it.]"
+)
+
+# Host runtime notices are user-role rows but never words a person typed. Keep this in sync with
+# session_rules.turns.is_runtime_user_text and the gateway's internal-notification footer.
+_RUNTIME_NOTICE_EXACT = frozenset({
+    "Continue from the compressed conversation context above. "
+    "This marker exists because no human user turn was available.",
+    "Continue from the compressed conversation context above. This marker exists because the compacted "
+    "transcript contained no preserved user turn.",
+    "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response "
+    "summarizing what you've found and accomplished so far, without calling any more tools.",
+    "[System: The previous response was cut off by a network error mid-stream — a transport "
+    "interruption, NOT a change in your capabilities. Your tools are still fully available; call "
+    "them as normal and ignore any earlier claim that you lack tool access. Continue the task "
+    "from where you left off. Do not restart or repeat prior text.]",
+    "[System: Your previous response was truncated by the output length limit. Continue exactly "
+    "where you left off. Do not restart or repeat prior text. Finish the answer directly.]",
+    "[System: The previous response was cut off by a network error mid-stream. Continue exactly "
+    "where you left off. Do not restart or repeat prior text. Finish the answer directly.]",
+    "[System: Your previous response contained only internal reasoning and never produced a "
+    "visible answer or tool call. Do not keep thinking. Produce your final answer as plain text "
+    "now (or make the tool call you were planning).]",
+    "[System: Continue now. Execute the required tool calls and only send your final answer "
+    "after completing the task.]",
+    "[System: Your previous message ended the turn with a fragment that is not a usable answer. "
+    "If the task is unfinished, continue it and then give the complete answer. If that fragment "
+    "WAS your complete answer, send it again exactly as before.]",
+    "Your previous turn indicated a tool call but none was included. Do not narrate a plan or "
+    "restate intent — issue the actual tool call now to continue the task.",
+    "You just executed tool calls but returned an empty response. Please process the tool "
+    "results above and continue with the task.",
+})
+_RUNTIME_NOTICE_PREFIXES = (
+    "[IMPORTANT: Background process ",
+    "[IMPORTANT: Shell hook wake.",
+    "[Your active task list was preserved across context compression]\n",
+    "[System: Your previous tool call ",
+    "[System: The active model for this chat has changed to ",
+    "Cronjob Response: ",
+    "[System note: the language server reported problems in files you edited this turn,",
+    "[ASYNC DELEGATION",
+    "[Planning state preserved",
+)
+_RUNTIME_NOTICE_RE = re.compile(
+    r"\[IMPORTANT: [0-9]+ background (?:process results arrived while this session was busy\."
+    r"|processes completed(?: for this session)?\.|subagent delegations completed for this session\.)"
+    r"|\[Background process \S+ heartbeat #\S+ — still running after "
+)
+_TIMESTAMP_PREFIX_RE = re.compile(
+    r"^\[(?:(?P<dow>[A-Z][a-z]{2}) (?P<date>\d{4}-\d{2}-\d{2}) (?P<time>\d{2}:\d{2}:\d{2})"
+    r"(?: (?P<tz>[^\]\r\n]+))?|(?P<iso>\d{4}-\d{2}-\d{2}T[^\]\r\n]+))\]\s*"
+)
+
+
+def _strip_timestamp_prefixes(text: str) -> str:
+    while (match := _TIMESTAMP_PREFIX_RE.match(text)) is not None:
+        text = text[match.end():]
+    return text
+
+
 def _unwrap_carrier(text: str) -> str:
     """The live part of a merged compression carrier, or the text itself when it is not one.
 
@@ -1264,20 +1531,85 @@ def _unwrap_carrier(text: str) -> str:
     context leads and the summary follows the delimiter, or the summary leads and the live text
     follows the end marker. Either way the card that decides the hop sits outside the summary, and
     reading the wrapped string finds no leading card, so an exhausted chain sends again at hop 1.
+    A standalone summary with no live part unwraps to the empty string.
     """
-    marker = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
     stripped = text.lstrip()
     # Delimiters inside an ordinary card or human quotation are body text, not host structure.
-    header = "[PRIOR CONTEXT — for reference only; not a new message]"
-    if stripped.startswith(header):
-        live, sep, _summary = stripped[len(header):].partition(
-            "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+    if stripped.startswith(_MERGED_PRIOR_CONTEXT_HEADER):
+        live, sep, _summary = stripped[len(_MERGED_PRIOR_CONTEXT_HEADER):].partition(
+            _MERGED_SUMMARY_DELIMITER
         )
         return live.strip() if sep else text
-    if stripped.startswith("[CONTEXT COMPACTION — REFERENCE ONLY]") and marker in stripped:
-        # Match the host projector: a later literal marker belongs to the live body.
-        return stripped.split(marker, 1)[1].strip()
+    if stripped.startswith(_SUMMARY_PREFIXES):
+        if _SUMMARY_END_MARKER in stripped:
+            # Match the host projector: a later literal marker belongs to the live body.
+            return stripped.split(_SUMMARY_END_MARKER, 1)[1].strip()
+        return ""
     return text
+
+
+def _presentation_of(raw: Any) -> str:
+    """The ``presentation`` marker in a stored ``display_metadata`` JSON blob, lower-cased."""
+    metadata = raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            metadata = json.loads(raw)
+        except (ValueError, TypeError):
+            return ""
+    if not isinstance(metadata, dict):
+        return ""
+    value = metadata.get("presentation")
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _is_pure_summary_text(text: str) -> bool:
+    stripped = text.lstrip()
+    if stripped.startswith(_SUMMARY_PREFIXES):
+        return not _unwrap_carrier(text).strip()
+    if stripped.startswith(_MERGED_PRIOR_CONTEXT_HEADER) and _MERGED_SUMMARY_DELIMITER in stripped:
+        return not _unwrap_carrier(text).strip()
+    return False
+
+
+def _has_leading_intercom_envelope(text: str) -> bool:
+    """True when ``text`` starts with a valid intercom card or bare hop tag.
+
+    Shared-chat sender labels and host queued-prompt lines may precede the card, exactly as
+    :func:`parse_intercom_tag` accepts them. A card later in the body is only a quotation.
+    """
+    stripped = text.lstrip()
+    if BARE_INTERCOM_TAG_RE.match(stripped) is not None:
+        return True
+    return _match_intercom_card(stripped) is not None
+
+
+def _is_runtime_notice_text(text: str) -> bool:
+    """True for host scaffolding / ordinary notices, never a human turn or an intercom card."""
+    stripped = _strip_timestamp_prefixes(text.lstrip()).strip()
+    if not stripped:
+        return True
+    if _has_leading_intercom_envelope(stripped):
+        return False
+    if stripped in _RUNTIME_NOTICE_EXACT or stripped.endswith(_INTERNAL_NOTIFICATION_FOOTER):
+        return True
+    return _RUNTIME_NOTICE_RE.match(stripped) is not None or stripped.startswith(_RUNTIME_NOTICE_PREFIXES)
+
+
+def is_synthetic_turn_text(text: str | None) -> bool:
+    """True when a pre_llm user_message cannot establish a fresh human turn.
+
+    Covers missing input, pure host summaries in every carrier shape, compression continuation
+    placeholders and ordinary runtime notices. A merged carrier whose live part is a card or a
+    human ask is not synthetic.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return True
+    if _is_pure_summary_text(text):
+        return True
+    live = _unwrap_carrier(text).strip()
+    if not live:
+        return True
+    return _is_runtime_notice_text(live)
 
 
 def parse_intercom_tag(text: str | None) -> tuple[int, int]:
@@ -1345,14 +1677,30 @@ _COMPRESSION_CONTINUATION_ROWS = frozenset({
 })
 
 
-def _stored_turn_tag(text: str, *, has_display_kind: bool) -> tuple[int, int] | None:
+def _stored_turn_tag(
+    text: str, *, has_display_kind: bool, display_kind: Any = "", display_metadata: Any = None,
+) -> tuple[int, int] | None:
+    """Tag for one stored user row, or None when the row is scaffolding/summary/notice."""
     live = _unwrap_carrier(text).strip()
     if not live or live in _COMPRESSION_CONTINUATION_ROWS:
         return None
     if not has_display_kind and (
-        live.startswith("[CONTEXT COMPACTION — REFERENCE ONLY]")
-        or (live.startswith("[OUT-OF-BAND USER MESSAGE") and live.endswith("[/OUT-OF-BAND USER MESSAGE]"))
+        live.startswith("[OUT-OF-BAND USER MESSAGE") and live.endswith("[/OUT-OF-BAND USER MESSAGE]")
     ):
+        return None
+    kind = str(display_kind or "").strip().lower()
+    # A stock Hermes plugin-injected peer card is persisted as internal_notification (with
+    # presentation=user in display_metadata); every other nonempty kind is display-only/synthetic.
+    if kind and kind != "internal_notification":
+        return None
+    presentation = _presentation_of(display_metadata)
+    if presentation == "notice":
+        return None
+    if kind == "internal_notification" and presentation != "user":
+        # An undeclared internal notification is gateway/background machinery; only a leading
+        # peer card (plugin injection) carries a hop.
+        return parse_intercom_tag(text) if intercom_card_sender(text) is not None else None
+    if presentation != "user" and _is_runtime_notice_text(live):
         return None
     return parse_intercom_tag(text)
 
@@ -1380,7 +1728,13 @@ def latest_user_message_tag(home: Path, session_id: str) -> tuple[int, int]:
             return 0, 0
         has_role = "role" in msg_cols
         has_display_kind = "display_kind" in msg_cols
+        has_display_metadata = "display_metadata" in msg_cols
         order_col = "id" if "id" in msg_cols else ("timestamp" if "timestamp" in msg_cols else "rowid")
+        select_cols = "content"
+        if has_display_kind:
+            select_cols += ", display_kind"
+        if has_display_metadata:
+            select_cols += ", display_metadata"
         current = sid
         seen: set[str] = set()
         for _ in range(_LINEAGE_MAX):
@@ -1390,10 +1744,11 @@ def latest_user_message_tag(home: Path, session_id: str) -> tuple[int, int]:
                 return -1, 0
             seen.add(current)
             where = "session_id = ?" + (" AND role = 'user'" if has_role else "")
-            # Stock Hermes marks standalone summaries hidden and mid-turn follow-ups steer.
-            # Other nonempty kinds are display-only or synthetic, not queued turn openers.
+            # Stock Hermes persists a plugin-injected peer card as internal_notification; other
+            # nonempty kinds are display-only/synthetic (standalone summaries are hidden, mid-turn
+            # follow-ups steer). Ordinary notices in internal_notification are filtered below.
             if has_display_kind:
-                where += " AND COALESCE(display_kind, '') = ''"
+                where += " AND COALESCE(display_kind, '') IN ('', 'internal_notification')"
             elif "_compressed_summary" in msg_cols and "_compressed_summary_has_user_turn" in msg_cols:
                 where += (
                     " AND (COALESCE(_compressed_summary, 0) = 0"
@@ -1404,12 +1759,17 @@ def latest_user_message_tag(home: Path, session_id: str) -> tuple[int, int]:
             if "active" in msg_cols:
                 where += " AND COALESCE(active, 1) = 1"
             rows = con.execute(
-                f"SELECT content FROM messages WHERE {where} ORDER BY {order_col} DESC",
+                f"SELECT {select_cols} FROM messages WHERE {where} ORDER BY {order_col} DESC",
                 (current,),
             )
             try:
                 for row in rows:
-                    tag = _stored_turn_tag(str(_row_get(row, "content") or ""), has_display_kind=has_display_kind)
+                    tag = _stored_turn_tag(
+                        str(_row_get(row, "content") or ""),
+                        has_display_kind=has_display_kind,
+                        display_kind=_row_get(row, "display_kind") if has_display_kind else "",
+                        display_metadata=_row_get(row, "display_metadata") if has_display_metadata else None,
+                    )
                     if tag is not None:
                         return tag
             finally:
@@ -1431,17 +1791,24 @@ def latest_user_message_hop(home: Path, session_id: str) -> int:
     return max(0, hop)
 
 
+def clean_card_sender(raw_label: str) -> str:
+    """Sanitize a sender display name without the blank fallback or the 60-char cap.
+
+    Strips quotes, brackets, CR/LF/TAB and control chars, lone surrogates and bidi/zero-width
+    formatting controls, then collapses whitespace. Returns "" when nothing readable remains.
+    """
+    cleaned = sanitize_utf8_text(str(raw_label or ""))
+    cleaned = _SENDER_STRIP_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def sanitize_card_sender(raw_label: str) -> str:
     """Format a sender name guaranteed to match Desktop's AGENT_MESSAGE_RE.
 
     Strips quotes, brackets, CR/LF/TAB and control chars, lone surrogates and bidi controls,
     collapses whitespace, falls back to "Hermes Session", and caps the result at 60 chars.
     """
-    cleaned = sanitize_utf8_text(str(raw_label or ""))
-    cleaned = _SENDER_STRIP_RE.sub(" ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned:
-        cleaned = "Hermes Session"
+    cleaned = clean_card_sender(raw_label) or "Hermes Session"
     if len(cleaned) > 60:
         cleaned = cleaned[:59].rstrip() + "\u2026"
     return cleaned
@@ -1450,8 +1817,11 @@ def sanitize_card_sender(raw_label: str) -> str:
 # The host expands these anywhere in the card, including the sender label
 # (agent/context_references.py). Built-ins are file/folder/git/url/diff/staged.
 # A registered provider is any @word:value the built-in pattern did not claim.
+# ``(?<!@)`` pins each attempt to the start of an ``@`` run: any match inside a run is
+# also found at its start, so skipping mid-run positions preserves semantics and keeps
+# scanning linear (no per-character retry across a long run).
 _DIRECTIVE_RE = re.compile(
-    r"@+(file|folder|diff|git|url):|@+(diff|staged)\b|@+([a-zA-Z][a-zA-Z0-9_-]*):",
+    r"(?<!@)@+(file|folder|diff|git|url):|(?<!@)@+(diff|staged)\b|(?<!@)@+([a-zA-Z][a-zA-Z0-9_-]*):",
     re.IGNORECASE,
 )
 
@@ -1477,6 +1847,68 @@ _BODY_FORMAT_CONTROLS_RE = re.compile(
     r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
 )
 
+# Codepoints that can sit on either side of a U+200D ZWJ inside an emoji sequence
+# (pictographs, symbols, modifiers, variation selectors, keycap marks).
+_EMOJI_PIECE_RANGES = (
+    (0x1F000, 0x1FAFF), (0x2600, 0x27BF), (0x2300, 0x23FF), (0x2B00, 0x2BFF),
+    (0x2190, 0x21FF), (0x25A0, 0x25FF), (0xFE00, 0xFE0F),
+)
+_EMOJI_PIECES = frozenset({0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x20E3, 0x2934, 0x2935, 0x3030, 0x303D, 0x3297, 0x3299})
+
+
+def _is_emoji_piece(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return cp in _EMOJI_PIECES or any(low <= cp <= high for low, high in _EMOJI_PIECE_RANGES)
+
+
+def _strip_body_format_controls(text: str) -> str:
+    """Drop invisible formatting controls from a body, keeping ZWJ only inside emoji."""
+    if not _BODY_FORMAT_CONTROLS_RE.search(text):
+        return text
+    kept: list[str] = []
+    length = len(text)
+    for index, ch in enumerate(text):
+        if ch == "\u200d":
+            before = text[index - 1] if index > 0 else ""
+            after = text[index + 1] if index + 1 < length else ""
+            if _is_emoji_piece(before) and _is_emoji_piece(after):
+                kept.append(ch)
+            continue
+        if _BODY_FORMAT_CONTROLS_RE.fullmatch(ch):
+            continue
+        kept.append(ch)
+    return "".join(kept)
+
+
+def sanitize_body_text(message: Any) -> str:
+    """Return the body exactly as it is formatted into an intercom card.
+
+    UTF-8 safe, invisible formatting controls removed (emoji ZWJ kept), directives
+    neutralized, and stock control-frame openers relabeled as peer quotes.
+    """
+    safe = _strip_body_format_controls(sanitize_utf8_text("" if message is None else str(message)))
+    return _CONTROL_FRAME_RE.sub("[peer-quoted ", neutralize_directives(safe))
+
+
+def body_has_visible_content(text: Any) -> bool:
+    """True when ``text`` has at least one character a reader can actually see."""
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    for ch in text:
+        if ch.isspace():
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cf", "Mn", "Me", "Zl", "Zp", "Zs"):
+            continue
+        cp = ord(ch)
+        if 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF or 0xE0000 <= cp <= 0xE007F:
+            continue
+        if cp in (0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0):
+            continue
+        return True
+    return False
+
 
 def sanitize_card_session_id(session_id: str) -> str:
     cleaned = _SENDER_STRIP_RE.sub("", sanitize_utf8_text(str(session_id or "")))
@@ -1495,8 +1927,7 @@ def format_intercom_message(
 ) -> str:
     card_name = neutralize_directives(sanitize_card_sender(sender_card_name))
     safe_sid = sanitize_card_session_id(sender_session_id)
-    safe_body = _BODY_FORMAT_CONTROLS_RE.sub("", sanitize_utf8_text(str(message or "")))
-    safe_body = _CONTROL_FRAME_RE.sub("[peer-quoted ", neutralize_directives(safe_body))
+    safe_body = sanitize_body_text(message)
     mode = "reply" if expect_reply else "fyi"
     tag = f"[intercom from={safe_sid} hop={hop}/{max_hops} mode={mode}]"
     if expect_reply and hop < max_hops:

@@ -51,6 +51,10 @@ class _OperationsView(dict):
 
 _OPERATIONS: _OperationsView = _OperationsView()
 _OPERATION_MAX = 4096
+# A finished operation is replayable for this long; live work never expires. A successful
+# outcome is bounded from its claim time; an uncertain one is protected for the full window
+# after it settled, so a slow transport still gets 120s of replay protection.
+_OPERATION_TTL = 120.0
 
 # One bucket per target. A long-lived process that talks to a new target every time must not
 # keep them all (R4-D06). The oldest buckets go first.
@@ -247,8 +251,45 @@ def _same_operation_target(record: dict[str, Any], target_arg: str, resolved_id:
 
 
 def _operation_is_live(record: dict[str, Any], token: str = "") -> bool:
-    """Active or uncertain calls cannot be evicted and silently delivered twice."""
+    """Active or unfinished calls cannot be evicted and silently delivered twice."""
+    if not isinstance(record, dict):
+        return False
     return bool(record.get("_inflight") or not record.get("result"))
+
+
+def _operation_is_replayable(record: dict[str, Any]) -> bool:
+    """A settled operation replays its stored outcome, including an uncertain one."""
+    return bool(isinstance(record, dict) and (record.get("delivered") or record.get("uncertain")))
+
+
+def _operation_is_expired(record: dict[str, Any], now_mono: float) -> bool:
+    """A finished operation is replayable for ``_OPERATION_TTL``; live work never expires.
+
+    Both successful and uncertain outcomes start their window at settlement.
+    """
+    if not isinstance(record, dict) or _operation_is_live(record):
+        return False
+    anchor = record.get("settled_at", record.get("claimed_at"))
+    try:
+        return (float(now_mono) - float(anchor)) >= _OPERATION_TTL
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _operation_is_protected_uncertain(record: dict[str, Any], now_mono: float) -> bool:
+    """An uncertain outcome inside its post-settlement window must never be evicted."""
+    return bool(
+        isinstance(record, dict)
+        and record.get("uncertain")
+        and not _operation_is_expired(record, now_mono)
+    )
+
+
+def _evict_expired_operations(now_mono: float) -> None:
+    """Drop finished operations past their retention window (caller holds ``_LOCK``)."""
+    for token, record in list(_OPERATIONS.items()):
+        if isinstance(record, dict) and _operation_is_expired(record, now_mono):
+            _OPERATIONS.pop(token, None)
 
 
 def _operation_record(request_id: str) -> dict[str, Any] | None:
@@ -262,11 +303,23 @@ def _operation_record(request_id: str) -> dict[str, Any] | None:
     return None
 
 
-def _make_room_for_operation() -> bool:
-    """Drop finished operations until one slot is free. Live ones stay. Returns False when
-    every slot holds work that is still in doubt, so the caller must refuse instead."""
+def _make_room_for_operation(now_mono: float | None = None) -> bool:
+    """Expire old finished operations, then drop finished successes until one slot is free.
+
+    Live claims and uncertain outcomes inside their post-settlement window stay. Returns
+    False when every slot holds protected work, so the caller must refuse instead.
+    """
+    now = time.monotonic() if now_mono is None else now_mono
+    _evict_expired_operations(now)
     while len(_OPERATIONS) >= _OPERATION_MAX:
-        finished = next((token for token, record in _OPERATIONS.items() if not _operation_is_live(record, token)), None)
+        finished = next(
+            (
+                token for token, record in _OPERATIONS.items()
+                if not _operation_is_live(record, token)
+                and not _operation_is_protected_uncertain(record, now)
+            ),
+            None,
+        )
         if finished is None:
             return False
         _OPERATIONS.pop(finished, None)
@@ -304,6 +357,11 @@ def _sanitize_label_override(raw: str) -> str:
     """Strip intercom tag syntax from a caller-supplied sender label so it cannot forge hop tags."""
     cleaned = _INTERCOM_TAG_STRIP_RE.sub(" ", str(raw or ""))
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _card_sender_name(raw: Any) -> str:
+    """Sanitize a sender display name exactly as the store renders a card label."""
+    return store.clean_card_sender(str(raw or ""))
 
 
 def _evict_stale_turn_hops(now_mono: float) -> None:
@@ -348,11 +406,9 @@ def on_pre_llm_call(
     if not sid:
         return None
     text = _message_text(user_message)
-    # Missing input and pure synthetic summaries cannot establish a fresh human turn.
-    if not text.strip() or (
-        text.lstrip().startswith("[CONTEXT COMPACTION — REFERENCE ONLY]")
-        and store._unwrap_carrier(text) == text
-    ):
+    # Missing input, pure summaries in any host carrier, continuation placeholders and ordinary
+    # runtime notices cannot establish a fresh human turn.
+    if store.is_synthetic_turn_text(text):
         return None
     hop, sender_max_hops = _parse_intercom_tag(text)
     home_key = str(store.resolve_home(ctx)) if ctx is not None else ""
@@ -395,6 +451,7 @@ def tool_session_list(args: dict[str, Any] | None, *, ctx: Any = None, session_i
     caller_key = store.calling_session_key()
     caller_user = store.calling_user_id()
 
+    truncated_box: list[bool] = [False]
     try:
         sessions = store.query_sessions(
             home,
@@ -407,6 +464,7 @@ def tool_session_list(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             limit=_pos_int(params.get("limit"), 20, minimum=1, maximum=100),
             include_cron=_parse_bool(params.get("include_cron", False), False),
             include_archived=_parse_bool(params.get("include_archived", False), False),
+            _truncated=truncated_box,
         )
     except store.UserBoundaryError:
         return _json({
@@ -429,6 +487,7 @@ def tool_session_list(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             "current_session_id": str(session_id or ""),
             "current_session_key": caller_key,
             "count": len(sessions),
+            "truncated": bool(truncated_box[0]),
             "sessions": sessions,
         }
     )
@@ -492,11 +551,15 @@ def _recent_sends_for(
     return visible, retained
 
 
-def _rollback_reservation(bucket_key: tuple[str, str], request_id: str) -> None:
-    """Release only this unsent operation's history; caller holds ``_LOCK``."""
+def _rollback_reservation(bucket_key: tuple[str, str], attempt_token: str) -> None:
+    """Release only this attempt's unsent counter slot; caller holds ``_LOCK``.
+
+    The counter identity is per admission attempt, so a refusal after a request id was
+    reused cannot erase an earlier attempt's retained history for the same public id.
+    """
     remaining = [
         entry for entry in _RECENT_SENDS.get(bucket_key, [])
-        if not (len(entry) > 3 and entry[3] == request_id)
+        if not (len(entry) > 3 and entry[3] == attempt_token)
     ]
     if remaining:
         _RECENT_SENDS[bucket_key] = remaining
@@ -534,16 +597,59 @@ def _surface_allowed(ctx: Any, side: str, *surfaces: str) -> bool:
     return bool(names.intersection(map(_surface_name, allow)) and not names.intersection(map(_surface_name, deny)))
 
 
-def _inject(ctx: Any, payload: str, target_key: str) -> bool:
-    """Queue a turn through the public host API without retrying a failed injection."""
+def _inject(ctx: Any, payload: str, target_key: str) -> str:
+    """Queue a turn through the public host API without retrying a failed injection.
+
+    Returns ``started`` (the host returned literal ``True``), ``unavailable`` (literal
+    ``False`` or no routable surface, a refusal where nothing was sent) or ``unconfirmed``
+    (the call raised or returned a non-boolean, so the host may have scheduled it).
+    """
     if not _sender_surface(ctx):
         logger.debug("hermes-intercom: refusing inject_message from an unroutable surface")
-        return False
+        return "unavailable"
     try:
-        return bool(ctx.inject_message(payload, session_key=target_key))
+        result = ctx.inject_message(payload, session_key=target_key)
     except Exception:
         logger.debug("hermes-intercom: ctx.inject_message raised", exc_info=True)
-        return False
+        return "unconfirmed"
+    if result is True:
+        return "started"
+    if result is False:
+        return "unavailable"
+    return "unconfirmed"
+
+
+def _retain_uncertain_operation(
+    send_token: tuple[str, str], *, payload_hash: str, message_body: str,
+    expect_reply: bool, caller_sid: str, resolved: Mapping[str, Any],
+    target_arg: str, home_key: str, result: dict[str, Any],
+) -> None:
+    """Keep an uncertain transport's outcome under its request id and dedup slot.
+
+    A retry replays this result instead of running the transport again, because the
+    first attempt may already have reached the target. ``settled_at`` anchors the 120s
+    protection window at the moment the outcome became uncertain.
+    """
+    with _LOCK:
+        held = _OPERATIONS.get(send_token)
+        record = dict(held or {})
+        record.pop("_inflight", None)
+        settled_at = time.monotonic()
+        record.update({
+            "payload_hash": record.get("payload_hash", payload_hash),
+            "delivered": False,
+            "uncertain": True,
+            "result": result,
+            "body": message_body,
+            "expect_reply": bool(expect_reply),
+            "from_session_id": record.get("from_session_id", caller_sid),
+            "target_session_id": resolved["session_id"],
+            "target_text": target_arg,
+            "home": home_key,
+            "claimed_at": record.get("claimed_at") or settled_at,
+            "settled_at": settled_at,
+        })
+        _OPERATIONS[send_token] = record
 
 
 def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_id: str = "", **_: Any) -> str:
@@ -565,21 +671,26 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
         )
 
     target_arg = _sanitize_utf8(raw_target or "").strip()
-    message_body = _sanitize_utf8(raw_message or "")
+    raw_body = raw_message or ""
     expect_reply = _parse_bool(params.get("expect_reply", False), False)
-    sender_label_override = _sanitize_label_override(_sanitize_utf8(raw_label or ""))
 
     if not target_arg:
         return _json({"ok": False, "error": "missing_target", "message": "target is required"})
-    if not message_body.strip():
+    if not raw_body.strip():
         return _json({"ok": False, "error": "empty_message", "message": "message must not be empty"})
-    if len(message_body) > _MESSAGE_MAX_CHARS:
+    # Bound the body before any body sanitation runs, so oversized input is refused
+    # without passing through the sanitizer at all.
+    if len(raw_body) > _MESSAGE_MAX_CHARS:
         return _json({
             "ok": False,
             "error": "message_too_large",
             "message": f"message exceeds {_MESSAGE_MAX_CHARS} characters.",
             "max_chars": _MESSAGE_MAX_CHARS,
         })
+    message_body = _sanitize_utf8(raw_body)
+    sender_label_override = _sanitize_label_override(_sanitize_utf8(raw_label or ""))
+    if not store.body_has_visible_content(store.sanitize_body_text(message_body)):
+        return _json({"ok": False, "error": "empty_message", "message": "message must not be empty"})
     if ctx is None or not hasattr(ctx, "inject_message"):
         return _json(
             {
@@ -706,10 +817,11 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
     if supplied_request:
         home_key = str(home)
         with _LOCK:
+            _evict_expired_operations(time.monotonic())
             prior_early = _OPERATIONS.get((home_key, supplied_request))
         if (
             prior_early is not None
-            and prior_early.get("delivered")
+            and _operation_is_replayable(prior_early)
             and prior_early.get("body") == message_body
             and bool(prior_early.get("expect_reply")) == bool(expect_reply)
             and _same_operation_sender(prior_early, caller_sid, home)
@@ -796,6 +908,12 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
         })
     send_token = (home_key, supplied_request) if supplied_request else (home_key, uuid.uuid4().hex)
     public_request = supplied_request or send_token[1]
+    # ``public_request`` is the public replay key: a retained operation answers retries
+    # under it. The counter identity is per admission attempt, because an expired or
+    # capacity-evicted request id can be reused as new work while the earlier attempt's
+    # history still sits inside a longer dedup or burst window, and a refusal may release
+    # only its own slot.
+    attempt_token = uuid.uuid4().hex
     identity = "\n".join((
         str(resolved["session_id"]), target_key, caller_sid, str(bool(expect_reply)), message_body,
     ))
@@ -808,6 +926,7 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
     keep_win = max(burst_win, dedup_win)
 
     with _LOCK:
+        _evict_expired_operations(now_mono)
         prior = _OPERATIONS.get(send_token)
         same_retry = prior is not None and (
             prior.get("body") == message_body
@@ -822,7 +941,7 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
                 "request_id": public_request,
                 "message": "request_id was already used with a different message.",
             })
-        if prior is not None and prior.get("delivered"):
+        if prior is not None and _operation_is_replayable(prior):
             return _json({**prior["result"], "replayed": True})
         if prior is not None:
             return _json({
@@ -833,7 +952,7 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             # Capacity is decided before the claim. Evicting the oldest entry here used to drop an
             # unknown or still-running submit, and the cap only ran after success, so a run of
             # unknown results grew without bound (R5-D01).
-            if not _make_room_for_operation():
+            if not _make_room_for_operation(now_mono):
                 return _json({
                     "ok": False,
                     "error": "operation_capacity",
@@ -852,7 +971,8 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
         _evict_stale_send_buckets(now_mono)
         history, retained = _recent_sends_for(bucket_key, now_mono, keep_win)
         if dedup_win > 0 and any(
-            sender == caller_sid and d == digest and (now_mono - ts) < dedup_win and tok != public_request
+            sender == caller_sid and d == digest and (now_mono - ts) < dedup_win
+            and tok != attempt_token
             for ts, sender, d, tok in history
         ):
             if prior is None:
@@ -866,12 +986,13 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
                     "message": f"Identical message already sent to {resolved['session_id']} within {dedup_win}s.",
                 }
             )
-        # Burst counts operations, not attempts: a retry of one request_id must not spend a second
-        # slot, and it must still be deliverable when the window is already full (D04).
+        # Burst counts admitted attempts, not public ids: a retry of a retained operation
+        # replays above and never reaches here, while a reused request id whose operation
+        # expired or was evicted is new work and must spend its own slot (D04).
         seen_tokens = {
             tok for ts, _sender, _d, tok in history if tok and (now_mono - ts) < burst_win
         }
-        if send_token[1] not in seen_tokens and len(seen_tokens) >= max_per_win:
+        if attempt_token not in seen_tokens and len(seen_tokens) >= max_per_win:
             if prior is None:
                 _OPERATIONS.pop(send_token, None)
             if bucket_key not in _RECENT_SENDS:
@@ -883,8 +1004,8 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
                     "message": f"Rate limit reached: {max_per_win} messages to {resolved['session_id']} within {burst_win}s.",
                 }
             )
-        if not any(tok == public_request for _ts, _sender, _d, tok in retained):
-            retained.append((now_mono, caller_sid, digest, public_request))
+        if not any(tok == attempt_token for _ts, _sender, _d, tok in retained):
+            retained.append((now_mono, caller_sid, digest, attempt_token))
         _RECENT_SENDS[bucket_key] = retained
         while len(_RECENT_SENDS) > _RECENT_SENDS_MAX_BUCKETS:
             oldest = min(
@@ -894,17 +1015,16 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             _BUCKET_HORIZON.pop(oldest, None)
 
     sender_info = store.lookup_sender_info(home, caller_sid, ns=ns, caller_session_key=caller_key)
-    real_short = sender_info["short_id"]
-    if sender_label_override:
-        room = max(0, 60 - len(f" ({real_short})") - 1) if real_short else 60
-        card_label = sender_label_override[:room].rstrip()
-        if real_short:
-            card_label = f"{card_label} ({real_short})"
-    elif sender_info["title"]:
-        title_short = sender_info["title"][:38].strip()
-        card_label = f"{title_short} ({sender_info['short_id']})"
+    # Sanitize before measuring so the visible name gets the full label budget, and a blank or
+    # unsafe-only override/title falls back to the next valid source instead of " (id)".
+    real_short = _card_sender_name(sender_info["short_id"])
+    display_name = _card_sender_name(sender_label_override) or _card_sender_name(sender_info["title"])
+    if display_name:
+        suffix = f" ({real_short})" if real_short else ""
+        room = max(1, 60 - len(suffix))
+        card_label = f"{display_name[:room].rstrip()}{suffix}"
     else:
-        card_label = sender_info["short_id"]
+        card_label = real_short
 
     payload = store.format_intercom_message(
         sender_card_name=card_label,
@@ -929,14 +1049,14 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
                     sid_to_key, key_to_entry = store._load_routing_map(con, home) if has_index else ({}, {})
                 finally:
                     con.close()
-            except sqlite3.Error:
+            except (sqlite3.Error, store.StoreReadError):
                 # The claim was taken and nothing was sent. Leaving it makes every later retry
                 # say request_in_flight forever (R5-D03). Release it and say the store failed.
                 with _LOCK:
                     held = _OPERATIONS.get(send_token)
                     if held and not held.get("delivered"):
                         _OPERATIONS.pop(send_token, None)
-                        _rollback_reservation(bucket_key, public_request)
+                        _rollback_reservation(bucket_key, attempt_token)
                     elif held is not None:
                         held.pop("_inflight", None)
                 return _json({
@@ -962,7 +1082,7 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             held = _OPERATIONS.get(send_token)
             if held and not held.get("delivered"):
                 _OPERATIONS.pop(send_token, None)
-                _rollback_reservation(bucket_key, public_request)
+                _rollback_reservation(bucket_key, attempt_token)
             elif held is not None:
                 held.pop("_inflight", None)
         return _json({
@@ -972,11 +1092,30 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             "target_session_id": resolved["session_id"],
             "message": "No confirmed route exists for this session. The stored session_key is metadata, not a route.",
         })
-    accepted = _inject(ctx, payload, target_key)
+    outcome = _inject(ctx, payload, target_key)
+    if outcome == "unconfirmed":
+        # The host did not confirm whether the turn was scheduled. Retain the uncertain
+        # result under this request id and keep the duplicate guard; never retry a transport.
+        result = {
+            "ok": False, "error": "injection_unconfirmed", "request_id": public_request,
+            "target_session_id": resolved["session_id"], "target_session_key": target_key,
+            "delivery_method": "inject_message",
+            "message": (
+                "The injection API did not confirm whether the turn was scheduled. "
+                "Check the target's history before resending."
+            ),
+        }
+        _retain_uncertain_operation(
+            send_token, payload_hash=payload_hash, message_body=message_body,
+            expect_reply=expect_reply, caller_sid=caller_sid, resolved=resolved,
+            target_arg=target_arg, home_key=home_key, result=result,
+        )
+        return _json(result)
+    accepted = outcome == "started"
     if not accepted:
         with _LOCK:
             _OPERATIONS.pop(send_token, None)
-            _rollback_reservation(bucket_key, public_request)
+            _rollback_reservation(bucket_key, attempt_token)
         return _json({
             "ok": False, "error": "injection_refused", "request_id": public_request,
             "target_session_id": resolved["session_id"], "target_session_key": target_key,
@@ -1036,6 +1175,7 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             "target_text": target_arg,
             "home": home_key,
             "claimed_at": (held.get("claimed_at") if held else None) or time.monotonic(),
+            "settled_at": time.monotonic(),
             "result": result,
         }
     return _json(result)
