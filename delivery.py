@@ -265,12 +265,11 @@ def _operation_is_replayable(record: dict[str, Any]) -> bool:
 def _operation_is_expired(record: dict[str, Any], now_mono: float) -> bool:
     """A finished operation is replayable for ``_OPERATION_TTL``; live work never expires.
 
-    A success is anchored at its claim time (the 4096/120s contract). An uncertain outcome
-    is anchored at settlement, so it stays protected for 120s after the transport settled.
+    Both successful and uncertain outcomes start their window at settlement.
     """
     if not isinstance(record, dict) or _operation_is_live(record):
         return False
-    anchor = record.get("settled_at", record.get("claimed_at")) if record.get("uncertain") else record.get("claimed_at")
+    anchor = record.get("settled_at", record.get("claimed_at"))
     try:
         return (float(now_mono) - float(anchor)) >= _OPERATION_TTL
     except (TypeError, ValueError, OverflowError):
@@ -1159,6 +1158,7 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             "target_text": target_arg,
             "home": home_key,
             "claimed_at": (held.get("claimed_at") if held else None) or time.monotonic(),
+            "settled_at": time.monotonic(),
             "result": result,
         }
     return _json(result)

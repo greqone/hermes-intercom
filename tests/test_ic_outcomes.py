@@ -10,7 +10,7 @@ real data is involved. The contract under test:
   transport call, keeping duplicate and conflict guards;
 * in-flight claims never expire or evict; uncertain outcomes are protected for
   120s after settlement; successful operations are bounded by the 4096/120s
-  contract anchored at claim time;
+  contract anchored at settlement;
 * a refusal never invokes a CLI and leaves no retry state.
 """
 from __future__ import annotations
@@ -255,7 +255,7 @@ def test_uncertain_early_replay_precedes_hop_guard(tmp_path: Path) -> None:
     assert len(ctx.calls) == 1
 
 
-def test_success_expiry_is_anchored_at_claimed_at(
+def test_success_expiry_is_anchored_at_settlement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, _ = _pair(tmp_path)
@@ -276,8 +276,13 @@ def test_success_expiry_is_anchored_at_claimed_at(
     assert replay["ok"] is True and replay.get("replayed") is True, replay
     assert len(ctx.calls) == 1
 
-    # The success window runs from claimed_at, so a slow settlement expires at claim+TTL.
-    clock["now"] = 1000.0 + delivery._OPERATION_TTL
+    # A slow host must not consume the advertised replay interval.
+    for now in (1000.0 + delivery._OPERATION_TTL, 1050.0 + delivery._OPERATION_TTL - 0.001):
+        clock["now"] = now
+        replay = _send(ctx, target=TARGET, message="slow success", request_id="slow-ok")
+        assert replay["ok"] is True and replay.get("replayed") is True, replay
+        assert len(ctx.calls) == 1
+    clock["now"] = 1050.0 + delivery._OPERATION_TTL
     fresh = _send(ctx, target=TARGET, message="slow success", request_id="slow-ok")
     assert fresh["ok"] is True and fresh.get("replayed") is not True, fresh
     assert len(ctx.calls) == 2
