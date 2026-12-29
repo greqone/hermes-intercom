@@ -574,7 +574,7 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
 
     if not target_arg:
         return _json({"ok": False, "error": "missing_target", "message": "target is required"})
-    if not message_body.strip():
+    if not message_body.strip() or not store.body_has_visible_content(store.sanitize_body_text(message_body)):
         return _json({"ok": False, "error": "empty_message", "message": "message must not be empty"})
     if len(message_body) > _MESSAGE_MAX_CHARS:
         return _json({

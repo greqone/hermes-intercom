@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sqlite3
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -1525,6 +1526,68 @@ _BODY_FORMAT_CONTROLS_RE = re.compile(
     r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
 )
 
+# Codepoints that can sit on either side of a U+200D ZWJ inside an emoji sequence
+# (pictographs, symbols, modifiers, variation selectors, keycap marks).
+_EMOJI_PIECE_RANGES = (
+    (0x1F000, 0x1FAFF), (0x2600, 0x27BF), (0x2300, 0x23FF), (0x2B00, 0x2BFF),
+    (0x2190, 0x21FF), (0x25A0, 0x25FF), (0xFE00, 0xFE0F),
+)
+_EMOJI_PIECES = frozenset({0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x20E3, 0x2934, 0x2935, 0x3030, 0x303D, 0x3297, 0x3299})
+
+
+def _is_emoji_piece(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return cp in _EMOJI_PIECES or any(low <= cp <= high for low, high in _EMOJI_PIECE_RANGES)
+
+
+def _strip_body_format_controls(text: str) -> str:
+    """Drop invisible formatting controls from a body, keeping ZWJ only inside emoji."""
+    if not _BODY_FORMAT_CONTROLS_RE.search(text):
+        return text
+    kept: list[str] = []
+    length = len(text)
+    for index, ch in enumerate(text):
+        if ch == "\u200d":
+            before = text[index - 1] if index > 0 else ""
+            after = text[index + 1] if index + 1 < length else ""
+            if _is_emoji_piece(before) and _is_emoji_piece(after):
+                kept.append(ch)
+            continue
+        if _BODY_FORMAT_CONTROLS_RE.fullmatch(ch):
+            continue
+        kept.append(ch)
+    return "".join(kept)
+
+
+def sanitize_body_text(message: Any) -> str:
+    """Return the body exactly as it is formatted into an intercom card.
+
+    UTF-8 safe, invisible formatting controls removed (emoji ZWJ kept), directives
+    neutralized, and stock control-frame openers relabeled as peer quotes.
+    """
+    safe = _strip_body_format_controls(sanitize_utf8_text("" if message is None else str(message)))
+    return _CONTROL_FRAME_RE.sub("[peer-quoted ", neutralize_directives(safe))
+
+
+def body_has_visible_content(text: Any) -> bool:
+    """True when ``text`` has at least one character a reader can actually see."""
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    for ch in text:
+        if ch.isspace():
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cf", "Mn", "Me", "Zl", "Zp", "Zs"):
+            continue
+        cp = ord(ch)
+        if 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF or 0xE0000 <= cp <= 0xE007F:
+            continue
+        if cp in (0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0):
+            continue
+        return True
+    return False
+
 
 def sanitize_card_session_id(session_id: str) -> str:
     cleaned = _SENDER_STRIP_RE.sub("", sanitize_utf8_text(str(session_id or "")))
@@ -1543,8 +1606,7 @@ def format_intercom_message(
 ) -> str:
     card_name = neutralize_directives(sanitize_card_sender(sender_card_name))
     safe_sid = sanitize_card_session_id(sender_session_id)
-    safe_body = _BODY_FORMAT_CONTROLS_RE.sub("", sanitize_utf8_text(str(message or "")))
-    safe_body = _CONTROL_FRAME_RE.sub("[peer-quoted ", neutralize_directives(safe_body))
+    safe_body = sanitize_body_text(message)
     mode = "reply" if expect_reply else "fyi"
     tag = f"[intercom from={safe_sid} hop={hop}/{max_hops} mode={mode}]"
     if expect_reply and hop < max_hops:
