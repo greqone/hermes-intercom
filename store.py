@@ -16,10 +16,11 @@ MIN_ID_PREFIX_LEN = 6
 
 # Characters that must never reach a Desktop agent card sender label: quotes/brackets,
 # CR/LF/TAB and control chars, lone UTF-16 surrogates (which cannot be UTF-8 encoded), and
-# bidi/zero-width formatting characters that can visually reorder a rendered card.
+# bidi/zero-width formatting characters that can visually reorder a rendered card. The
+# format-control set matches _BODY_FORMAT_CONTROLS_RE so labels and bodies agree.
 _SENDER_STRIP_RE = re.compile(
     r"['\"\[\]\r\n\t\x00-\x1f\x7f]"
-    r"|[\ud800-\udfff\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]"
+    r"|[\ud800-\udfff\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
 )
 
 # Cards/tags are parsed only at the START of the text (never inside a user-supplied body).
@@ -1480,17 +1481,24 @@ def latest_user_message_hop(home: Path, session_id: str) -> int:
     return max(0, hop)
 
 
+def clean_card_sender(raw_label: str) -> str:
+    """Sanitize a sender display name without the blank fallback or the 60-char cap.
+
+    Strips quotes, brackets, CR/LF/TAB and control chars, lone surrogates and bidi/zero-width
+    formatting controls, then collapses whitespace. Returns "" when nothing readable remains.
+    """
+    cleaned = sanitize_utf8_text(str(raw_label or ""))
+    cleaned = _SENDER_STRIP_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def sanitize_card_sender(raw_label: str) -> str:
     """Format a sender name guaranteed to match Desktop's AGENT_MESSAGE_RE.
 
     Strips quotes, brackets, CR/LF/TAB and control chars, lone surrogates and bidi controls,
     collapses whitespace, falls back to "Hermes Session", and caps the result at 60 chars.
     """
-    cleaned = sanitize_utf8_text(str(raw_label or ""))
-    cleaned = _SENDER_STRIP_RE.sub(" ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned:
-        cleaned = "Hermes Session"
+    cleaned = clean_card_sender(raw_label) or "Hermes Session"
     if len(cleaned) > 60:
         cleaned = cleaned[:59].rstrip() + "\u2026"
     return cleaned

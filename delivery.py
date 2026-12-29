@@ -306,6 +306,11 @@ def _sanitize_label_override(raw: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _card_sender_name(raw: Any) -> str:
+    """Sanitize a sender display name exactly as the store renders a card label."""
+    return store.clean_card_sender(str(raw or ""))
+
+
 def _evict_stale_turn_hops(now_mono: float) -> None:
     """Drop expired or malformed hop-memory entries (caller holds ``_LOCK``) (W213a)."""
     for key, entry in list(_TURN_HOP.items()):
@@ -897,17 +902,16 @@ def tool_session_send(args: dict[str, Any] | None, *, ctx: Any = None, session_i
             _BUCKET_HORIZON.pop(oldest, None)
 
     sender_info = store.lookup_sender_info(home, caller_sid, ns=ns, caller_session_key=caller_key)
-    real_short = sender_info["short_id"]
-    if sender_label_override:
-        room = max(0, 60 - len(f" ({real_short})") - 1) if real_short else 60
-        card_label = sender_label_override[:room].rstrip()
-        if real_short:
-            card_label = f"{card_label} ({real_short})"
-    elif sender_info["title"]:
-        title_short = sender_info["title"][:38].strip()
-        card_label = f"{title_short} ({sender_info['short_id']})"
+    # Sanitize before measuring so the visible name gets the full label budget, and a blank or
+    # unsafe-only override/title falls back to the next valid source instead of " (id)".
+    real_short = _card_sender_name(sender_info["short_id"])
+    display_name = _card_sender_name(sender_label_override) or _card_sender_name(sender_info["title"])
+    if display_name:
+        suffix = f" ({real_short})" if real_short else ""
+        room = max(1, 60 - len(suffix))
+        card_label = f"{display_name[:room].rstrip()}{suffix}"
     else:
-        card_label = sender_info["short_id"]
+        card_label = real_short
 
     payload = store.format_intercom_message(
         sender_card_name=card_label,
