@@ -546,7 +546,7 @@ def query_sessions(
             con.close()
 
     by_route: dict[str, dict[str, Any]] = {}
-    route_rank: dict[str, tuple[bool, float]] = {}
+    route_rank: dict[str, tuple[bool, float, str]] = {}
     for r in rows:
         sid = str(_row_get(r, "id") or "")
         if not sid:
@@ -852,6 +852,125 @@ def _resolve_ancestor_alias(
     return None
 
 
+def _compressed_key_ancestor_ids(
+    home: Path, needle_low: str, *, _shared: list[bool] | None = None
+) -> list[str]:
+    """Exact route-key owners that ended by compression and can alias to a continuation.
+
+    Only an exact stored ``session_key`` or routing-index entry for ``needle_low`` qualifies.
+    Prefix, title and arbitrary route guesses never reach this helper.
+    """
+    db_path = Path(home) / "state.db"
+    if not needle_low or not db_path.is_file():
+        return []
+    con: sqlite3.Connection | None = None
+    try:
+        con = _connect_ro(db_path)
+        _begin_read(con)
+        _note_shared(con, _shared)
+        colset = {c.lower() for c in _column_names(con, "sessions")}
+        if "id" not in colset or "end_reason" not in colset:
+            return []
+        candidates: set[str] = set()
+        if "session_key" in colset:
+            rows = con.execute(
+                "SELECT id FROM sessions WHERE lower(COALESCE(session_key, '')) = ?",
+                (needle_low,),
+            ).fetchall()
+            candidates.update(str(_row_get(row, "id") or "") for row in rows)
+        _sid_to_key, entries = _load_routing_map(con, home)
+        for key, entry in entries.items():
+            if key.lower() == needle_low:
+                sid = str(entry.get("session_id") or "").strip()
+                if sid:
+                    candidates.add(sid)
+        compressed: list[str] = []
+        for sid in candidates:
+            if not sid:
+                continue
+            row = con.execute(
+                "SELECT end_reason FROM sessions WHERE lower(id) = ? LIMIT 1",
+                (sid.lower(),),
+            ).fetchone()
+            if row is None:
+                continue
+            reason = str(_row_get(row, "end_reason") or "").strip().lower()
+            if reason in _COMPRESSED_END_REASONS:
+                compressed.append(sid)
+        return compressed
+    except sqlite3.Error as exc:
+        raise StoreReadError(str(exc)) from exc
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _exact_key_live_rows(
+    home: Path, needle_low: str, *, ns: str, caller_session_id: str, caller_session_key: str,
+    _shared: list[bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Active, addressable rows that exactly own route key ``needle_low``.
+
+    Used only to refuse guessing when two live siblings share one route key. Ended/reset
+    predecessors and compression ancestors are excluded, so a normal reset takeover still
+    resolves the single live successor.
+    """
+    db_path = Path(home) / "state.db"
+    if not needle_low or not db_path.is_file():
+        return []
+    con: sqlite3.Connection | None = None
+    try:
+        con = _connect_ro(db_path)
+        _begin_read(con)
+        _note_shared(con, _shared)
+        colset = {c.lower() for c in _column_names(con, "sessions")}
+        if "id" not in colset:
+            return []
+        select_list = "id, " + _projection(colset, _SESSION_OPTIONAL_COLUMNS)
+        if "parent_session_id" in colset and "end_reason" in colset:
+            select_list += (
+                ", (SELECT s2.end_reason FROM sessions s2 WHERE s2.id = sessions.parent_session_id)"
+                " AS parent_end_reason"
+            )
+        sid_to_key, _entries = _load_routing_map(con, home)
+        rows_by_id: dict[str, Any] = {}
+        if "session_key" in colset:
+            for row in con.execute(
+                f"SELECT {select_list} FROM sessions WHERE lower(COALESCE(session_key, '')) = ?",
+                (needle_low,),
+            ):
+                sid = str(_row_get(row, "id") or "")
+                if sid:
+                    rows_by_id[sid] = row
+        for sid, key in sid_to_key.items():
+            if key.lower() == needle_low and sid not in rows_by_id:
+                row = con.execute(
+                    f"SELECT {select_list} FROM sessions WHERE id = ? LIMIT 1", (sid,)
+                ).fetchone()
+                if row is not None:
+                    rows_by_id[sid] = row
+        live: list[dict[str, Any]] = []
+        for row in rows_by_id.values():
+            item = _row_to_session(
+                row, sid_to_key, ns=ns, caller_session_id=caller_session_id,
+                caller_session_key=caller_session_key,
+            )
+            if item is None:
+                continue
+            if str(item.get("session_key") or "").lower() != needle_low:
+                continue
+            if item.get("_end_reason") in _BOUNDARY_END_REASONS:
+                continue
+            if item.get("_active") and not item.get("_archived") and not item.get("_cron"):
+                live.append(item)
+        return live
+    except sqlite3.Error as exc:
+        # An unreadable profile must not look like "no other owner of this key": the caller
+        # would then deliver into one of two live siblings the fault kept hidden.
+        raise StoreReadError(str(exc)) from exc
+    finally:
+        if con is not None:
+            con.close()
 
 
 def _row_to_session(r, sid_to_key, *, ns, caller_session_id, caller_session_key):
@@ -1134,6 +1253,15 @@ def resolve_target(
         # old id (S-R01). The ended id is not a target.
         if str(direct.get("_end_reason") or "").strip().lower() in _BOUNDARY_END_REASONS:
             return None, []
+        if needle_low != direct["session_id"].lower() and needle_low in (
+            direct["session_key"].lower(), direct["root_session_id"].lower()
+        ):
+            live_key_rows = _exact_key_live_rows(
+                home, needle_low, ns=ns, caller_session_id=caller_session_id,
+                caller_session_key=caller_session_key, _shared=_shared,
+            )
+            if len(live_key_rows) > 1:
+                return None, live_key_rows[:8]
         return direct, []
 
     # Resolve physical compression edges before any route-key deduplication.
@@ -1141,6 +1269,22 @@ def resolve_target(
         home, needle_low, [], ns=ns, caller_session_id=caller_session_id,
         caller_session_key=caller_session_key, _shared=_shared,
     )
+    if not descendants:
+        # An exact route key owned by a compression ancestor aliases to its live continuation
+        # just like that ancestor's id. Multiple continuations stay ambiguous; no title/prefix
+        # guess is made from a key.
+        key_descendants: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for ancestor_id in _compressed_key_ancestor_ids(home, needle_low, _shared=_shared):
+            for item in _ancestor_descendants(
+                home, ancestor_id.lower(), [], ns=ns, caller_session_id=caller_session_id,
+                caller_session_key=caller_session_key, _shared=_shared,
+            ):
+                sid = str(item.get("session_id") or "").lower()
+                if sid and sid not in seen_ids:
+                    seen_ids.add(sid)
+                    key_descendants.append(item)
+        descendants = key_descendants
     if len(descendants) == 1:
         return descendants[0], []
     if len(descendants) > 1:
